@@ -59,12 +59,11 @@ struct BucketBackendConfig {
     // actually triggers pod eviction. Set it to the real quota minus headroom.
     int64_t max_physical_bytes = 0;
 
-    // How long ActualDiskBytesUsedLocked() caches its directory-scan result
-    // (milliseconds). Bounds scan cost under a high offload rate; larger =
-    // cheaper but a staler physical bound (disk may momentarily exceed the cap
-    // by roughly one interval's worth of writes), smaller = tighter but scans
-    // more often. <=0 disables caching (scan every check). Only relevant when
-    // max_physical_bytes > 0.
+    // Lifetime of a per-disk physical-usage sample, in milliseconds. The
+    // next capacity check refreshes an expired sample. Store writes are
+    // accounted for between scans; changes made externally are observed on
+    // the next walk. Values <= 0 scan on every check. Used only when the
+    // bucket backend enforces a physical cap.
     int64_t disk_scan_cache_ms = 500;
 
     // Write the final partial bucket in the current offload cycle instead of
