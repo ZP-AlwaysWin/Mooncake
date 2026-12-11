@@ -1,0 +1,9 @@
+run,attempts,missing,read_rpc_delta,removed_content,removed_payloads_found_in_bucket_files,removed_still_absent,replaced_content,replaced_payloads_found_in_bucket_files,replacement_v2,verified,witnesses,wrong
+fix-5s-e1,90,118,0,v1,v1,False,empty,v1+v2,False,0,118,0
+fix-5s-e2,1,0,118,v1,v1,False,v1,v1+v2,False,118,118,0
+fix-half-e1,1,0,118,v1,v1,False,v1,v1+v2,False,118,118,0
+fix-half-e2,1,0,118,v1,v1,False,v2,v1+v2,True,118,118,0
+orig-5s-e1,90,118,0,v1,v1,False,empty,v1+v2,False,0,118,0
+orig-5s-e2,1,0,118,v1,v1,False,v2,v1+v2,True,118,118,0
+orig-half-e1,90,118,0,v1,v1,False,empty,v1+v2,False,0,118,0
+orig-half-e2,1,0,118,v1,v1,False,v2,v1+v2,True,118,118,0

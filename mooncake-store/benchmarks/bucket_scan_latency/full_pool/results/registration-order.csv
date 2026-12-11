@@ -1,0 +1,9 @@
+run,v1,v2
+fix-5s-order-first-old-after-old,12,
+fix-5s-order-first-old-after-new,12,
+fix-5s-order-first-new-after-old,,12
+fix-5s-order-first-new-after-new,,12
+orig-half-order-first-old-after-old,12,
+orig-half-order-first-old-after-new,12,
+orig-half-order-first-new-after-old,,12
+orig-half-order-first-new-after-new,,12
