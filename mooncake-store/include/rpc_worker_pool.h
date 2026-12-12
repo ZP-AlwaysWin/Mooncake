@@ -21,7 +21,7 @@ namespace mooncake {
 
 namespace rpc_worker_pool_detail {
 
-enum class PublishKind { Barrier, Reservation, Completion, DiskReport };
+enum class PublishKind { Barrier, Reservation, Completion, DiskReport, ReadLease };
 struct PublishScope {
     explicit PublishScope(PublishKind kind) : kind(kind), previous(current) { current = this; }
     ~PublishScope() { current = previous; }

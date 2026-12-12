@@ -230,8 +230,6 @@ static void RegisterCacheRpc(coro_rpc::coro_rpc_server& server,
            &WrappedMasterService::BatchProbeKey,
            &WrappedMasterService::BatchQueryIp,
            &WrappedMasterService::BatchReplicaClear,
-           &WrappedMasterService::GetReplicaList,
-           &WrappedMasterService::BatchGetReplicaList,
            &WrappedMasterService::GetReplicaListForAdmin,
            &WrappedMasterService::BatchGetReplicaListForAdmin,
            &WrappedMasterService::PutRevokeFenced,
@@ -257,6 +255,8 @@ static void RegisterCacheRpc(coro_rpc::coro_rpc_server& server,
            &WrappedMasterService::MarkTaskToComplete,
            &WrappedMasterService::PromotionObjectHeartbeat>(server, service,
                                                             pool);
+    pool.Register<&WrappedMasterService::GetReplicaList, true, rpc_worker_pool_detail::PublishKind::ReadLease>(server, service);
+    pool.Register<&WrappedMasterService::BatchGetReplicaList, true, rpc_worker_pool_detail::PublishKind::ReadLease>(server, service);
     pool.Register<&WrappedMasterService::PutStartFenced, true, rpc_worker_pool_detail::PublishKind::Reservation>(server, service);
     pool.Register<&WrappedMasterService::BatchPutStartFenced, true, rpc_worker_pool_detail::PublishKind::Reservation>(server, service);
     pool.Register<&WrappedMasterService::PutEndFenced, true, rpc_worker_pool_detail::PublishKind::Completion>(server, service);
@@ -999,15 +999,16 @@ int main(int argc, char** argv) {
                 prior_catalog = bytes;
                 prior_topology = topology;
             }
-            if (kind == Kind::Reservation || kind == Kind::DiskReport || kind == Kind::Completion) {
+            if (kind == Kind::Reservation || kind == Kind::DiskReport || kind == Kind::Completion || kind == Kind::ReadLease) {
                 const auto ticket = submitted;
-                scope->before_reply = [&, kind, ticket] {
+                const auto reply_epoch = term.load();
+                scope->before_reply = [&, kind, ticket, reply_epoch] {
                     const bool skip_address = kind == Kind::Reservation && address_mode != "wait";
                     if (skip_address) ++skipped_waits;
                     if (kind != Kind::Completion && !skip_address && !(kind == Kind::Reservation ? publisher.WaitCommitted(ticket) : publisher.Wait(ticket))) {
                         std::cerr << "REQUEST_FENCED reason=publisher ticket=" << ticket << std::endl; std::_Exit(70);
                     }
-                    if (!may_reply(term.load())) {
+                    if (!may_reply(reply_epoch)) {
                         std::cerr << "REQUEST_FENCED reason=authority term=" << term.load() << std::endl; std::_Exit(70);
                     }
                 };
