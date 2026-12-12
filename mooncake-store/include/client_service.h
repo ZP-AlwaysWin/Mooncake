@@ -1285,6 +1285,11 @@ class Client {
     // For high availability
     std::unique_ptr<ha::LeaderCoordinator> leader_coordinator_;
     std::mutex leader_switch_mutex_;
+    std::mutex read_recovery_mutex_;
+    std::condition_variable read_recovery_cv_;
+    uint64_t ready_leader_generation_{0};
+    template <typename Read>
+    auto RetryMasterRead(Read&& read);
     std::optional<ha::MasterView> current_master_view_;
     std::string direct_master_address_;
     std::thread leader_monitor_thread_;

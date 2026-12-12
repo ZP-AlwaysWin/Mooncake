@@ -1,4 +1,8 @@
+#include "ha_ssd_generation.h"
+#include "memory_range_allocator.h"
 #include "master_service.h"
+#include "memory_fresh_scope.h"
+#include "memory_parallel_finish.h"
 #include "config/replica_selection_config.h"
 
 #include <algorithm>
@@ -1127,6 +1131,7 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
 
 auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     // Reject writer backpressure before installing a segment. Otherwise the
     // primary can report success for a mount that standby replay never sees.
     std::optional<OrderedOpLogWriter::Reservation> reservation;
@@ -1170,6 +1175,17 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
         registration->Commit();
     }
 
+    if (mount_result == ErrorCode::OK && memory_replication_enabled_) {
+        auto access = segment_manager_.getSegmentAccess();
+        auto old = access.GetAllocator(segment.id);
+        auto replacement = std::make_shared<memory_ha::MemoryRangeAllocator>(
+            segment.name, segment.base, segment.size, segment.te_endpoint,
+            segment.protocol);
+        if (!old || old->size() ||
+            !access.ReplaceAllocators({{segment.id, old, replacement}}))
+            throw std::runtime_error(
+                "cannot install memory replication allocator");
+    }
     if (mount_result == ErrorCode::OK && reservation) {
         auto persisted = PersistSegmentOpForHA("MountSegment",
                                                std::move(*reservation), *entry);
@@ -1438,6 +1454,7 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
 auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                                    const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     // A remount can contain several segments. Admit the complete event group
     // before rebinding any of them, rather than silently logging only a prefix.
     std::optional<OrderedOpLogWriter::Reservation> reservation;
@@ -2373,6 +2390,7 @@ auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
                                        const TenantId& tenant_id,
                                        uint64_t ttl_ms)
     -> std::vector<tl::expected<void, ErrorCode>> {
+    auto memory_transaction = EnterMemoryTransaction();
     ReplicateConfig config;
     config.soft_pin_action = SoftPinAction::ENABLE;
     config.soft_pin_ttl_ms = ttl_ms;
@@ -2499,6 +2517,7 @@ void MasterService::OnClientSessionChanged(const ClientSessionEvent& event) {
 }
 
 void MasterService::ClearInvalidHandles() {
+    auto memory_transaction = EnterMemoryTransaction();
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     ClearInvalidHandlesLocked();
 }
@@ -2513,6 +2532,7 @@ void MasterService::ClearInvalidHandlesLocked() {
 }
 
 void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
+    auto memory_transaction = EnterMemoryTransaction();
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     (void)ClearStaleHandles([&owner](const Replica& replica) {
         return replica.is_local_disk_replica() && replica.is_completed() &&
@@ -2521,9 +2541,9 @@ void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
 }
 
 tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
-    const std::function<bool(const Replica&)>& is_stale) {
+    const std::function<bool(const Replica&)>& is_stale, bool chunked_offboarding) {
     std::optional<ErrorCode> first_persist_error;
-    VisitNamespaces([&](const TenantId& tenant_id, metadata::Namespace& ns) {
+    const auto collect = [&](metadata::Namespace& ns) {
         // Reader pre-check: an object with nothing to sweep never takes the
         // write lock. Each picked object is classified again under its own
         // write lock below, since it may have changed, and one torn down or
@@ -2535,7 +2555,11 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
                 to_sweep.push_back(object.ref());
             }
         }
-        for (const auto& object : to_sweep) {
+        return to_sweep;
+    };
+    const auto clean = [&](const TenantId& tenant_id, auto begin, auto end) {
+        for (auto it = begin; it != end; ++it) {
+            const auto& object = *it;
             // The by-reference accessor skips the invalid-replica cleanup,
             // which would drop the stale replicas before this pass could see
             // what it erased.
@@ -2585,7 +2609,34 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
             }
             accessor.Erase();
         }
-    });
+    };
+    if (!chunked_offboarding) {
+        VisitNamespaces([&](const TenantId& tenant_id, metadata::Namespace& ns) {
+            const auto refs = collect(ns);
+            clean(tenant_id, refs.begin(), refs.end());
+        });
+    } else {
+        // OFFLINE rejects new resource registration. Collect versioned refs
+        // under a shared snapshot, then revalidate each under its write guard.
+        // Do not keep a route cursor, snapshot lock or namespace pointer
+        // across acquisition of the mutation gate.
+        std::vector<std::pair<TenantId, std::vector<route::ObjectRef>>> candidates;
+        {
+            std::shared_lock snapshot(master_state_mutex_);
+            VisitNamespaces([&](const TenantId& tenant, metadata::Namespace& ns) {
+                candidates.emplace_back(tenant, collect(ns));
+            });
+        }
+        for (const auto& [tenant, refs] : candidates) {
+            constexpr size_t kCleanupChunk = 128;
+            for (size_t i = 0; i < refs.size(); i += kCleanupChunk) {
+                auto transaction = EnterMemoryTransaction();
+                std::shared_lock snapshot(master_state_mutex_);
+                clean(tenant, refs.begin() + i,
+                      refs.begin() + std::min(refs.size(), i + kCleanupChunk));
+            }
+        }
+    }
     if (first_persist_error) {
         return tl::make_unexpected(*first_persist_error);
     }
@@ -2593,6 +2644,7 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
 }
 
 bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
+    auto memory_transaction = EnterMemoryTransaction();
     std::unordered_set<UUID, boost::hash<UUID>> prepared_segment_ids;
     prepared_segment_ids.reserve(job.prepared_segments.size());
     for (const auto& prepared : job.prepared_segments) {
@@ -2650,6 +2702,12 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
         }
 
         if (!job.metadata_cleanup_accepted) {
+            const bool chunked = memory_transaction.has_value();
+            if (chunked) {
+                // Publish segment unavailability before admitting new work.
+                snapshot_lock.unlock();
+                memory_transaction.reset();
+            }
             const auto cleanup_result =
                 ClearStaleHandles([&job](const Replica& replica) {
                     if (!replica.is_completed()) {
@@ -2661,13 +2719,14 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                     }
                     return replica.is_memory_replica() &&
                            replica.isAffiliatedWith(job.retired_session);
-                });
+                }, chunked);
             if (!cleanup_result) {
                 LOG(ERROR) << "client_id=" << job.client_id
                            << ", action=queue_client_offboarding_metadata"
                            << ", error=" << toString(cleanup_result.error());
                 return false;
             }
+            if (chunked) snapshot_lock.lock();
             bool unfinished_affiliated_replica = false;
             VisitNamespaces(
                 [&](const TenantId& /*tenant_id*/, metadata::Namespace& ns) {
@@ -2691,6 +2750,11 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                     << "client_id=" << job.client_id
                     << ", action=wait_client_offboarding_processing_replica";
                 return false;
+            }
+            if (chunked) {
+                snapshot_lock.unlock();
+                memory_transaction.emplace(std::move(*EnterMemoryTransaction()));
+                snapshot_lock.lock();
             }
             job.metadata_cleanup_accepted = true;
         }
@@ -2784,6 +2848,7 @@ void MasterService::TaskCleanupThreadFunc() {
             continue;
         }
 
+        auto memory_transaction = EnterMemoryTransaction();
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         {
             auto write_access = task_manager_.get_write_access();
@@ -2823,6 +2888,7 @@ void MasterService::WeightReconciliationThreadFunc() {
 auto MasterService::UnmountSegment(const UUID& segment_id,
                                    const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     // Capacity must be available before PrepareUnmountSegment releases the
     // allocator. Returning an error afterwards would make retries unable to
     // recover the missing retirement event from an already-deleted segment.
@@ -2905,6 +2971,7 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                            const UUID& client_id,
                                            uint64_t grace_period_ms)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
 
@@ -2986,13 +3053,25 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
 #endif
 }
 
+bool MasterService::EligibleFreshKeys(const std::vector<std::string>& keys,
+                                      const TenantId& tenant) {
+    std::shared_lock lock(master_state_mutex_);
+    for (const auto& key : keys) {
+        MetadataAccessorRO access(this, MakeObjectIdentityForRequest(key,tenant));
+        if (access.IsPublished()) return false;
+    }
+    return true;
+}
+
 auto MasterService::ExistKey(const std::string& key, const TenantId& tenant_id)
     -> tl::expected<bool, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     return ExistKeyImpl(key, tenant_id, /*grant_lease=*/true);
 }
 
 auto MasterService::ProbeKey(const std::string& key, const TenantId& tenant_id)
     -> tl::expected<bool, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     return ExistKeyImpl(key, tenant_id, /*grant_lease=*/false);
 }
 
@@ -3036,12 +3115,14 @@ bool MasterService::ReadExistence(
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKey(
     const std::vector<std::string>& keys, const TenantId& tenant_id) {
+    auto memory_transaction = EnterMemoryTransaction();
     return BatchExistKeyImpl(keys, tenant_id, /*grant_lease=*/true);
 }
 
 std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchProbeKey(
     const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
     const TenantId& tenant_id) {
+    auto memory_transaction = EnterMemoryTransaction();
     if (keys.empty()) return {};
     std::string_view invalid_reason;
     if (policy.lease_mode != ProbeLeaseMode::None &&
@@ -3118,6 +3199,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
 
 auto MasterService::GetAllKeys(const TenantId& tenant_id)
     -> tl::expected<std::vector<std::string>, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::vector<std::string> all_keys;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const metadata::Namespace* ns =
@@ -3137,6 +3219,7 @@ auto MasterService::GetAllKeys(const TenantId& tenant_id)
 
 auto MasterService::GetAllSegments()
     -> tl::expected<std::vector<std::string>, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
     std::vector<std::string> all_segments;
     auto err = segment_access.GetAllSegments(all_segments);
@@ -3166,6 +3249,7 @@ auto MasterService::GetNoFSegmentsByName(const std::string& segment_name)
 
 auto MasterService::GetSegmentsDetail()
     -> tl::expected<std::vector<SegmentDetailInfo>, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
 
     // Get full info of all segments (including Segment and client_id)
@@ -3205,6 +3289,7 @@ auto MasterService::GetSegmentsDetail()
 
 auto MasterService::QuerySegments(const std::string& segment)
     -> tl::expected<std::pair<size_t, size_t>, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
     size_t used, capacity;
     auto err = segment_access.QuerySegments(segment, used, capacity);
@@ -3216,6 +3301,7 @@ auto MasterService::QuerySegments(const std::string& segment)
 
 auto MasterService::QuerySegmentStatus(const std::string& segment_name)
     -> tl::expected<SegmentStatus, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
     SegmentStatus status = SegmentStatus::UNDEFINED;
     auto err = segment_access.GetSegmentStatusByName(segment_name, status);
@@ -3227,6 +3313,7 @@ auto MasterService::QuerySegmentStatus(const std::string& segment_name)
 
 auto MasterService::QuerySegmentStatusById(const UUID& segment_id)
     -> tl::expected<SegmentStatus, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
     SegmentStatus status = SegmentStatus::UNDEFINED;
     auto err = segment_access.GetSegmentStatusById(segment_id, status);
@@ -4399,6 +4486,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
 
 auto MasterService::QueryIp(const UUID& client_id)
     -> tl::expected<std::vector<std::string>, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
     std::vector<Segment> segments;
     ErrorCode err = segment_access.GetClientSegments(client_id, segments);
@@ -4436,6 +4524,7 @@ auto MasterService::BatchQueryIp(const std::vector<UUID>& client_ids)
     -> tl::expected<
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
         ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>
         results;
     results.reserve(client_ids.size());
@@ -4452,6 +4541,7 @@ auto MasterService::BatchReplicaClear(
     const std::vector<std::string>& object_keys, const UUID& client_id,
     const std::string& segment_name, const std::string& tenant_id)
     -> tl::expected<std::vector<std::string>, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     std::vector<std::string> cleared_keys;
     cleared_keys.reserve(object_keys.size());
@@ -4684,6 +4774,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
     -> tl::expected<
         std::unordered_map<std::string, std::vector<Replica::Descriptor>>,
         ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::unordered_map<std::string, std::vector<Replica::Descriptor>> results;
     std::regex pattern;
 
@@ -4726,6 +4817,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
 auto MasterService::GetReplicaList(const std::string& key,
                                    const TenantId& tenant_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
 
@@ -4785,7 +4877,24 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
     }
     MasterMetricManager::instance().inc_valid_get_nums();
     // Grant the lease while the key still protects the advertised replicas.
-    metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
+    // Optional bounded reserve-ahead: the client still receives the original
+    // TTL. Reuse a previously quorum-confirmed longer lease only when it fully
+    // covers this request; this trades at most reserve_ms extra retention for
+    // fewer metadata commits on hot repeated reads.
+    static const int reserve_ms = [] {
+        const char* value = std::getenv("MC_MEMORY_HA_READ_LEASE_RESERVE_MS");
+        return value ? std::clamp(std::atoi(value), 0, 1000) : 0;
+    }();
+    if (memory_replication_enabled_ && reserve_ms > 0) {
+        SpinLocker lease_lock(&metadata.lock);
+        const auto minimum = std::chrono::system_clock::now() +
+                             std::chrono::milliseconds(default_kv_lease_ttl_);
+        if (metadata.lease_->ExpiresAt() < minimum)
+            metadata.lease_->ExtendTo(minimum +
+                                      std::chrono::milliseconds(reserve_ms));
+    } else
+        metadata.GrantReadLease(
+            std::chrono::milliseconds(default_kv_lease_ttl_));
 
     // Promotion-on-hit eligibility: only when no MEMORY replica is
     // present but at least one LOCAL_DISK replica is. Decided here while
@@ -4835,6 +4944,7 @@ void MasterService::ReadFollowUps::Run(MasterService& service) const {
 auto MasterService::GetReplicaListForAdmin(const std::string& key,
                                            const TenantId& tenant_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     assert(tenant_id.IsValid());
     const auto object_id = MakeObjectIdentity(key, tenant_id);
 
@@ -4868,6 +4978,7 @@ auto MasterService::ReadReplicaListForAdmin(const ObjectMetadata& metadata)
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
                                    const TenantId& tenant_id) {
+    auto memory_transaction = EnterMemoryTransaction();
     using GetResult = tl::expected<GetReplicaListResponse, ErrorCode>;
 
     assert(tenant_id.IsValid());
@@ -4898,6 +5009,7 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
                                            const TenantId& tenant_id) {
+    auto memory_transaction = EnterMemoryTransaction();
     using GetResult = tl::expected<GetReplicaListResponse, ErrorCode>;
 
     assert(tenant_id.IsValid());
@@ -5235,6 +5347,12 @@ auto MasterService::InsertMetadata(
                      residency_affinity_id, config.KVCacheKindForKey(0));
     auto& metadata = accessor.Get();
     metadata.shared_kv_allocation_id = shared_allocation_id;
+    if (!replica_list.empty()) {
+        metadata.memory_ha_write_generation = replica_list.front().id;
+        for (const auto& replica : replica_list)
+            metadata.memory_ha_write_generation =
+                std::min(metadata.memory_ha_write_generation, replica.id);
+    }
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
@@ -5451,20 +5569,55 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
 auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                              const TenantId& tenant_id,
                              const uint64_t slice_length,
-                             const ReplicateConfig& config)
+                             const ReplicateConfig& config,
+                             const std::string& memory_operation_id)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "put_start");
     if (!plan) {
         return tl::make_unexpected(plan.error());
     }
+    return PutStartPrepared(client_id, object_id, slice_length, config, memory_operation_id, *plan, false);
+}
+
+std::optional<MasterService::PutBatchResult> MasterService::TryUniformFencedStart(
+    const UUID& client, const std::vector<std::string>& keys, const std::vector<uint64_t>& sizes,
+    const ReplicateConfig& cfg, const std::vector<std::string>& ops, const std::string& tenant) {
+    auto* batch = memory_ha::FinishBatch::current;
+    if (!batch || !batch->only_fresh || tenant != "default" || IsTenantQuotaEnabled() ||
+        keys.empty() || keys.size() > 128 || sizes.size()!=keys.size() || ops.size()!=keys.size() ||
+        cfg.replica_num!=1 || cfg.dfs_replica_num || cfg.nof_replica_num ||
+        cfg.session_ids || cfg.group_ids || cfg.residency_affinity_ids || cfg.per_key_preferred_hca_names)
+        return std::nullopt;
+    for (size_t i=0; i<keys.size(); ++i)
+        if (keys[i].empty() || sizes[i]!=sizes.front() || ops[i].empty() || ops[i].size()>64)
+            return std::nullopt;
+    const auto resolved = ResolveRequestTenantId(TenantId(tenant));
+    auto plan = PrepareWriteStart(client, keys.front(), resolved, sizes.front(), cfg, "batch_put_start");
+    if (!plan || !plan->group_id.empty()) return std::nullopt;
+    PutBatchResult results;
+    results.reserve(keys.size());
+    std::shared_lock state(master_state_mutex_);
+    for (size_t i=0; i<keys.size(); ++i) {
+        ObjectIdentity id{resolved, keys[i]};
+        results.push_back(PutStartPrepared(client, id, sizes[i], cfg, ops[i], *plan, true));
+    }
+    return results;
+}
+
+auto MasterService::PutStartPrepared(const UUID& client_id, const ObjectIdentity& object_id,
+    uint64_t slice_length, const ReplicateConfig& config, const std::string& memory_operation_id,
+    const WriteStartPlan& plan, bool batch_holds_state)
+    -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    const auto& key = object_id.user_key;
     std::optional<std::unique_lock<std::mutex>> weight_group_operation_lock;
-    if (!plan->group_id.empty() &&
-        weight_manager_.IsManagedGroup(plan->group_id)) {
+    if (!plan.group_id.empty() &&
+        weight_manager_.IsManagedGroup(plan.group_id)) {
         weight_group_operation_lock.emplace(
-            weight_manager_.LockGroup(object_id.tenant_id, plan->group_id));
-        if (!weight_manager_.AllowsGroupMemberMutation(plan->group_id)) {
+            weight_manager_.LockGroup(object_id.tenant_id, plan.group_id));
+        if (!weight_manager_.AllowsGroupMemberMutation(plan.group_id)) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
@@ -5473,14 +5626,22 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
     auto admit = [&](bool* dfs_allocation_failed)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
         auto now = std::chrono::system_clock::now();
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_, std::defer_lock);
+        if (!batch_holds_state) shared_lock.lock();
+        memory_ha::FreshScope fresh_scope;
         // The accessor holds the key across the stale cleanup and the
         // create, so no other writer of the key lands in between.
         MetadataAccessorRW accessor(this, object_id,
                                     MetadataAccessorRW::CreateKey{});
+        auto* parallel=memory_ha::FinishBatch::current;
+        if (parallel && parallel->only_fresh && accessor.IsPublished()) {
+            parallel->deferred.push_back(key);
+            return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
         if (auto admitted = accessor.Grow(0); !admitted) {
             return tl::make_unexpected(admitted.error());
         }
+        const bool new_key = !accessor.IsPublished();
         if (auto cleaned =
                 CleanupStaleBeforeWrite("PutStart(stale cleanup)", accessor);
             !cleaned) {
@@ -5488,6 +5649,27 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
         if (accessor.IsPublished()) {
             auto& metadata = accessor.Get();
+            // Retry the same reservation after a lost Start acknowledgement.
+            // The operation ID and exact addresses are replicated together.
+            // Never extend the pending-write lifetime on a retry.
+            if (!memory_operation_id.empty() &&
+                metadata.memory_ha_operation_id == memory_operation_id &&
+                metadata.client_id == client_id &&
+                metadata.TotalLength() == slice_length &&
+                accessor.InProcessing() &&
+                metadata.put_start_time + put_start_discard_timeout_sec_ >=
+                    now) {
+                std::vector<Replica::Descriptor> reserved;
+                for (const auto& replica : metadata.GetAllReplicas()) {
+                    if (!replica.is_memory_replica() ||
+                        !replica.is_processing() ||
+                        replica.has_invalid_mem_handle())
+                        return tl::make_unexpected(
+                            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                    reserved.push_back(replica.get_descriptor());
+                }
+                if (!reserved.empty()) return reserved;
+            }
             if (metadata.HasReplica(&Replica::fn_is_completed) ||
                 metadata.put_start_time + put_start_discard_timeout_sec_ >=
                     now) {
@@ -5497,6 +5679,11 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                     metadata.GrantReadLease(
                         std::chrono::milliseconds(default_kv_lease_ttl_));
                 }
+                if ((memory_replication_enabled_ ||
+                     !memory_operation_id.empty()) &&
+                    !metadata.HasReplica(&Replica::fn_is_completed))
+                    return tl::make_unexpected(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
             if (enable_oplog_ && ordered_oplog_writer_) {
@@ -5518,17 +5705,24 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
             accessor.Erase();
         }
 
-        return AllocateAndInsertMetadata(
-            accessor, client_id, slice_length, config, plan->writer_host_id,
-            plan->group_id, plan->residency_affinity_id, now,
-            plan->soft_pin_request, std::nullopt, dfs_allocation_failed);
+        auto allocated = AllocateAndInsertMetadata(
+            accessor, client_id, slice_length, config, plan.writer_host_id,
+            plan.group_id, plan.residency_affinity_id, now,
+            plan.soft_pin_request, std::nullopt, dfs_allocation_failed);
+        // The accessor captures on release; assign before that capture and ACK.
+        if (allocated) {
+            accessor.Get().memory_ha_operation_id = memory_operation_id;
+            if (new_key && !memory_operation_id.empty() && memory_ha::fresh_capture_enabled)
+                memory_ha::fresh_object = &accessor.Get();
+        }
+        return allocated;
     };
 
     // Tenant over-quota remains a background-eviction concern. Bucket-count
     // exhaustion is different: see AdmitWithDfsRecovery.
     auto result = AdmitWithDfsRecovery(config, admit);
     if (result && weight_group_operation_lock) {
-        weight_manager_.RecordImportWrite(object_id.tenant_id, plan->group_id);
+        weight_manager_.RecordImportWrite(object_id.tenant_id, plan.group_id);
     }
     return result;
 }
@@ -5536,8 +5730,37 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
 auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                            const TenantId& tenant_id, ReplicaType replica_type)
     -> tl::expected<void, ErrorCode> {
-    const auto& key = object_meta.key;
+    return FinishMemoryWrite(client_id, object_meta, tenant_id, replica_type, std::nullopt);
+}
+auto MasterService::FinishMemoryWrite(const UUID& client_id, const ObjectMeta& object_meta,
+                                      const TenantId& tenant_id, ReplicaType replica_type,
+                                      std::optional<uint64_t> generation)
+    -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    return FinishMemoryWriteLocked(client_id,object_meta,tenant_id,replica_type,generation);
+}
+
+std::vector<tl::expected<void,ErrorCode>> MasterService::BatchFinishMemoryWrite(
+    const UUID& client,const std::vector<ObjectMeta>& objects,
+    const std::vector<uint64_t>& generations,ReplicaType type,const TenantId& tenant) {
+    auto transaction = EnterMemoryTransaction();
+    if (objects.size()!=generations.size()) return {tl::unexpected(ErrorCode::INVALID_PARAMS)};
+    std::vector<tl::expected<void,ErrorCode>> result;
+    result.reserve(objects.size());
+    if (memory_ha::FinishBatch::current && type == ReplicaType::MEMORY) {
+        std::shared_lock lock(master_state_mutex_);
+        for(size_t i=0;i<objects.size();++i)
+            result.push_back(FinishMemoryWriteLocked(client,objects[i],tenant,type,generations[i]));
+    } else for(size_t i=0;i<objects.size();++i)
+        result.push_back(FinishMemoryWrite(client,objects[i],tenant,type,generations[i]));
+    return result;
+}
+
+tl::expected<void,ErrorCode> MasterService::FinishMemoryWriteLocked(
+    const UUID& client_id,const ObjectMeta& object_meta,const TenantId& tenant_id,
+    ReplicaType replica_type,std::optional<uint64_t> generation) {
+    const auto& key = object_meta.key;
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
@@ -5558,6 +5781,8 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             object_meta.shared_kv_allocation_id) {
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
+    if (generation && (!*generation || metadata.memory_ha_write_generation!=*generation))
+        return tl::unexpected(ErrorCode::INVALID_WRITE);
 
     auto is_target_replica = [replica_type](const Replica& replica) {
         if (replica_type == ReplicaType::ALL) {
@@ -5725,6 +5950,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
 auto MasterService::AddReplica(const UUID& client_id, const std::string& key,
                                const TenantId& tenant_id, Replica& replica)
     -> tl::expected<bool, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     auto retaining_guard =
         client_sessions_.TryAcquireRetainingSession(client_id);
     if (!retaining_guard) {
@@ -5783,8 +6009,13 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    const bool replacing_existing =
-        metadata.HasReplica(&Replica::fn_is_local_disk_replica);
+    // A disk replica from another Store incarnation cannot suppress this owner.
+    const bool replacing_existing = metadata.HasReplica(
+        [client_id](const Replica& rep) {
+            return rep.type() == ReplicaType::LOCAL_DISK &&
+                   rep.get_descriptor().get_local_disk_descriptor().client_id ==
+                       client_id;
+        });
 
     if (enable_oplog_ && ordered_oplog_writer_) {
         std::vector<Replica::Descriptor> post;
@@ -5857,6 +6088,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
                               ReplicaType replica_type,
                               uint64_t expected_shared_allocation_id)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
@@ -5973,6 +6205,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
 auto MasterService::PutEnd(const UUID& client_id, const std::string& key,
                            const TenantId& tenant_id, ReplicaType replica_type)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     return PutEnd(client_id, ObjectMeta{key, std::nullopt}, tenant_id,
                   replica_type);
 }
@@ -5980,6 +6213,7 @@ auto MasterService::PutEnd(const UUID& client_id, const std::string& key,
 std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutEnd(
     const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
     const TenantId& tenant_id, ReplicaType replica_type) {
+    auto memory_transaction = EnterMemoryTransaction();
     assert(tenant_id.IsValid());
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(object_metas.size());
@@ -5993,6 +6227,7 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutEnd(
 std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutRevoke(
     const UUID& client_id, const std::vector<std::string>& keys,
     const TenantId& tenant_id, ReplicaType replica_type) {
+    auto memory_transaction = EnterMemoryTransaction();
     assert(tenant_id.IsValid());
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(keys.size());
@@ -6027,6 +6262,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 
+    auto memory_transaction = EnterMemoryTransaction();
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto placement = AllocationStrategy::ResolvePlacement(config);
     if (!placement) return tl::make_unexpected(placement.error());
@@ -6484,6 +6720,7 @@ auto MasterService::UpsertEnd(const UUID& client_id,
                               const TenantId& tenant_id,
                               ReplicaType replica_type)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     return PutEnd(client_id, object_meta, tenant_id, replica_type);
 }
 
@@ -6491,6 +6728,7 @@ auto MasterService::UpsertEnd(const UUID& client_id, const std::string& key,
                               const TenantId& tenant_id,
                               ReplicaType replica_type)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     return UpsertEnd(client_id, ObjectMeta{key, std::nullopt}, tenant_id,
                      replica_type);
 }
@@ -6499,6 +6737,7 @@ auto MasterService::UpsertRevoke(const UUID& client_id, const std::string& key,
                                  const TenantId& tenant_id,
                                  ReplicaType replica_type)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     return PutRevoke(client_id, key, tenant_id, replica_type);
 }
 
@@ -6508,6 +6747,7 @@ MasterService::BatchUpsertStart(const UUID& client_id,
                                 const TenantId& tenant_id,
                                 const std::vector<uint64_t>& slice_lengths,
                                 const ReplicateConfig& config) {
+    auto memory_transaction = EnterMemoryTransaction();
     assert(tenant_id.IsValid());
     if (keys.size() != slice_lengths.size()) {
         LOG(ERROR) << "BatchUpsertStart: keys.size()=" << keys.size()
@@ -6541,12 +6781,14 @@ MasterService::BatchUpsertStart(const UUID& client_id,
 std::vector<tl::expected<void, ErrorCode>> MasterService::BatchUpsertEnd(
     const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
     const TenantId& tenant_id) {
+    auto memory_transaction = EnterMemoryTransaction();
     return BatchPutEnd(client_id, object_metas, tenant_id, ReplicaType::ALL);
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterService::BatchUpsertRevoke(
     const UUID& client_id, const std::vector<std::string>& keys,
     const TenantId& tenant_id) {
+    auto memory_transaction = EnterMemoryTransaction();
     return BatchPutRevoke(client_id, keys, tenant_id);
 }
 
@@ -6693,6 +6935,7 @@ auto MasterService::EvictDiskReplica(const UUID& client_id,
                                      const TenantId& tenant_id,
                                      ReplicaType replica_type)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     auto result =
         EvictDiskReplicaImpl(client_id, key, tenant_id, replica_type, nullptr);
     if (!result) {
@@ -6707,6 +6950,7 @@ auto MasterService::EvictDiskReplicaIfCurrent(const UUID& client_id,
                                               ReplicaType replica_type,
                                               ReplicaID expected_replica_id)
     -> tl::expected<bool, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     return EvictDiskReplicaImpl(client_id, key, tenant_id, replica_type,
                                 &expected_replica_id);
 }
@@ -6717,9 +6961,17 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchEvictDiskReplica(
     assert(tenant_id.IsValid());
     std::vector<tl::expected<void, ErrorCode>> results;
     results.reserve(keys.size());
-    for (const auto& key : keys) {
-        results.push_back(
-            EvictDiskReplica(client_id, key, tenant_id, replica_type));
+    // An SSD watermark RPC may evict hundreds of thousands of independent
+    // replicas. Keep the per-item results ordered, but let waiting writes
+    // enter between committed chunks. No object lock crosses this boundary.
+    constexpr size_t kEvictionChunk = 128;
+    for (size_t begin = 0; begin < keys.size(); begin += kEvictionChunk) {
+        auto memory_transaction = EnterMemoryTransaction();
+        const size_t end = std::min(begin + kEvictionChunk, keys.size());
+        for (size_t i = begin; i < end; ++i) {
+            results.push_back(
+                EvictDiskReplica(client_id, keys[i], tenant_id, replica_type));
+        }
     }
     return results;
 }
@@ -7516,6 +7768,7 @@ static void LogRemoveRefused(const std::string& key, ErrorCode error) {
 
 auto MasterService::Remove(const std::string& key, const TenantId& tenant_id,
                            bool force) -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     return RemoveObject(key, tenant_id, force, false);
 }
 
@@ -7523,6 +7776,7 @@ auto MasterService::RemoveObject(const std::string& key,
                                  const TenantId& tenant_id, bool force,
                                  bool allow_managed_weight)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
@@ -7546,6 +7800,9 @@ auto MasterService::RemoveObject(const std::string& key,
     if (enable_ha_ && enable_oplog_) {
         return MarkRemovedAndPersist(object_id.tenant_id, key, metadata);
     }
+    if (memory_ha::retire_disk_generation &&
+        !memory_ha::retire_disk_generation(object_id.tenant_id.value(),key))
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     accessor.Erase();
     return {};
 }
@@ -7657,6 +7914,11 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
                 continue;
             }
         } else {
+            if (memory_ha::retire_disk_generation &&
+                !memory_ha::retire_disk_generation(tenant_id.value(),candidate.key)) {
+                result.skipped_object=true;
+                continue;
+            }
             accessor.Erase();
         }
         result.freed_bytes += freed;
@@ -7668,6 +7930,7 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
 auto MasterService::RemoveByRegex(const std::string& regex_pattern,
                                   const TenantId& tenant_id, bool force)
     -> tl::expected<long, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     assert(tenant_id.IsValid());
     std::regex pattern;
 
@@ -7692,6 +7955,7 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
 }
 
 long MasterService::RemoveAll(bool force) {
+    auto memory_transaction = EnterMemoryTransaction();
     long removed_count = 0;
     int64_t total_freed_size = 0;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -7752,6 +8016,7 @@ long MasterService::RemoveAll(bool force) {
 }
 
 long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
+    auto memory_transaction = EnterMemoryTransaction();
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto now = std::chrono::system_clock::now();
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
@@ -7784,6 +8049,7 @@ long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
 auto MasterService::BatchRemove(const std::vector<std::string>& keys,
                                 const TenantId& tenant_id, bool force)
     -> std::vector<tl::expected<void, ErrorCode>> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::vector<tl::expected<void, ErrorCode>> results(keys.size());
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
 
@@ -7851,6 +8117,11 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
         if (enable_ha_ && enable_oplog_) {
             results[original_idx] =
                 MarkRemovedAndPersist(normalized_tenant, key, metadata);
+            continue;
+        }
+        if (memory_ha::retire_disk_generation &&
+            !memory_ha::retire_disk_generation(normalized_tenant.value(),key)) {
+            results[original_idx]=tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             continue;
         }
         accessor.Erase();
@@ -8326,6 +8597,7 @@ size_t MasterService::GetKeyCount() const {
 
 auto MasterService::Ping(const UUID& client_id)
     -> tl::expected<PingResponse, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     return PingResponse(view_version_, client_sessions_.Ping(client_id));
 }
 
@@ -8355,6 +8627,7 @@ MasterService::GetStorageConfig() const {
 auto MasterService::MountLocalDiskSegment(const UUID& client_id,
                                           bool enable_offloading)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     if (!offload_config_.enable_offload) {
         LOG(ERROR) << "	The offload functionality is not enabled";
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
@@ -8378,6 +8651,7 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
 
 auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     if (!offload_config_.enable_offload) {
         LOG(ERROR) << "The offload functionality is not enabled";
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
@@ -8431,13 +8705,14 @@ bool MasterService::HasMountedLocalDiskSegment(const UUID& client_id) {
 auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
                                            bool enable_offloading)
     -> tl::expected<std::vector<OffloadTaskItem>, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     auto serving_guard = client_sessions_.TryAcquireServingSession(client_id);
     if (!serving_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto pending = local_ssd_manager_.SetOffloadingAndTakePending(
-        client_id, enable_offloading);
+        client_id, enable_offloading, offload_config_.offloading_queue_limit);
     if (!pending) {
         LOG(ERROR) << "Local disk segment not found with client id = "
                    << client_id;
@@ -8453,7 +8728,7 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
     // (OBJECT_HAS_REPLICATION_TASK).
     for (auto& task : *pending) {
         const auto object_id =
-            MakeObjectIdentity(task.key, TenantId(task.tenant_id));
+            MakeObjectIdentity(task.key, TenantId(memory_ha::DecodeDiskScope(task.tenant_id).first));
         MetadataAccessorRW accessor(this, object_id);
         if (accessor.Exists()) {
             accessor.GetState().offloading_task.reset();
@@ -8464,6 +8739,7 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
 
 auto MasterService::PollRemoveAll(const UUID& client_id)
     -> tl::expected<bool, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     return local_ssd_manager_.ConsumeRemoveAll(client_id);
 }
@@ -8471,6 +8747,7 @@ auto MasterService::PollRemoveAll(const UUID& client_id)
 auto MasterService::ReportSsdCapacity(const UUID& client_id,
                                       int64_t ssd_total_capacity_bytes)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     if (ssd_total_capacity_bytes < 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -8507,6 +8784,7 @@ auto MasterService::NotifyOffloadSuccess(
     const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
     const std::vector<StorageObjectMetadata>& metadatas)
     -> tl::expected<void, ErrorCode> {
+    auto memory_transaction = EnterMemoryTransaction();
     if (tasks.size() != metadatas.size()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -8527,9 +8805,12 @@ auto MasterService::NotifyOffloadSuccess(
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& task = tasks[i];
         const auto& metadata = metadatas[i];
-        const TenantId task_tenant = enable_multi_tenants_
-                                         ? TenantId(task.tenant_id)
-                                         : TenantId::Default();
+        const auto [logical_tenant, version] = memory_ha::DecodeDiskScope(task.tenant_id);
+        if (logical_tenant.empty()) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        const TenantId task_tenant = enable_multi_tenants_ ? TenantId(logical_tenant) : TenantId::Default();
+        if (memory_ha::disk_generation &&
+            version != memory_ha::disk_generation(task_tenant.value(),task.key)) continue;
+        if (!memory_ha::disk_generation && !version.empty()) continue;
         const auto request_object_id =
             MakeObjectIdentityForRequest(task.key, task_tenant);
 
@@ -8556,7 +8837,9 @@ auto MasterService::NotifyOffloadSuccess(
         }
 
         Replica replica(client_id, metadata.data_size,
-                        metadata.transport_endpoint, ReplicaStatus::COMPLETE,
+                        version.empty() ? metadata.transport_endpoint :
+                            metadata.transport_endpoint + std::string(memory_ha::disk_endpoint_marker) + version,
+                        ReplicaStatus::COMPLETE,
                         owner_session);
         bool handled_existing_object = false;
         bool added_new_local_disk_replica = false;
@@ -8603,7 +8886,13 @@ auto MasterService::NotifyOffloadSuccess(
                         // registration is refused.
                         refused_unmounted = true;
                     } else if (!obj_metadata.HasReplica(
-                                   &Replica::fn_is_local_disk_replica)) {
+                                   [client_id](const Replica& rep) {
+                                       return rep.type() ==
+                                                  ReplicaType::LOCAL_DISK &&
+                                              rep.get_descriptor()
+                                                      .get_local_disk_descriptor()
+                                                      .client_id == client_id;
+                                   })) {
                         std::vector<Replica> replicas;
                         replicas.emplace_back(std::move(replica));
                         obj_metadata.AddReplicas(std::move(replicas));
@@ -8756,7 +9045,10 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
             source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
         auto err = local_ssd_manager_.EnqueueOffload(
             *client_id,
-            OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
+            OffloadTaskItem{.tenant_id = memory_ha::disk_generation ?
+                memory_ha::DiskScope(object_id.tenant_id.value(),
+                    memory_ha::disk_generation(object_id.tenant_id.value(),object_id.user_key)) :
+                object_id.tenant_id.value(),
                             .key = object_id.user_key,
                             .size = size},
             offload_config_.offloading_queue_limit);
@@ -8798,7 +9090,7 @@ bool MasterService::CancelQueuedOffloadTask(route::ObjectState& state,
     }
 
     if (!local_ssd_manager_.CancelOffloadsIfAllPending(
-            mirror_clients, object_id.tenant_id, object_id.user_key)) {
+            mirror_clients, memory_ha::disk_generation ? TenantId(memory_ha::DiskScope(object_id.tenant_id.value(),memory_ha::disk_generation(object_id.tenant_id.value(),object_id.user_key))) : object_id.tenant_id, object_id.user_key)) {
         return false;
     }
 
@@ -8873,6 +9165,7 @@ void MasterService::BackoffCandidate(const ObjectIdentity& object_id,
 }
 
 size_t MasterService::RunPromotionCandidateRetry() {
+    auto memory_transaction = EnterMemoryTransaction();
     if (!promotion_on_hit_ || promotion_candidates_.Empty()) {
         return 0;
     }
@@ -9779,6 +10072,7 @@ void MasterService::EvictionThreadFunc() {
             // Try discarding expired processing keys and ongoing replication
             // tasks if we have not done this for a long time.
             {
+                auto memory_transaction = EnterMemoryTransaction();
                 std::shared_lock<std::shared_mutex> shared_lock(
                     master_state_mutex_);
                 VisitNamespaces([&](const TenantId& /*tenant_id*/,
@@ -9853,6 +10147,7 @@ void MasterService::EvictionThreadFunc() {
 uint64_t MasterService::DiscardExpiredProcessingReplicas(
     const metadata::Namespace& ns,
     const std::chrono::system_clock::time_point& now) {
+    auto memory_transaction = EnterMemoryTransaction();
     std::list<DiscardedReplicas> discarded_replicas;
     uint64_t freed_memory_bytes = 0;
     const TenantId& tenant_id = ns.id();
@@ -9865,7 +10160,32 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
     // holds now.
     const auto keys = ns.InFlightKeys();
 
-    for (const auto& key : keys) {
+    // The HA observer journals write-guard release. Inspect candidates under
+    // shared guards first so a scan does not publish unchanged objects.
+    // The existing exclusive path rechecks every predicate before mutating.
+    std::vector<std::string> processing, replication, offloading, promotion;
+    if (memory_mutation_gate_) {
+        for (const auto& key : keys) {
+            auto guard = ns.objects.Read(key);
+            if (!guard) continue;
+            const auto& state = guard->state();
+            const auto due = [&](const auto& task) {
+                return task && task->start_time + put_start_release_timeout_sec_ <= now;
+            };
+            if (state.is_processing) {
+                const auto& meta = guard->metadata();
+                if (!meta.IsValid() || meta.AllReplicas(&Replica::fn_is_completed) ||
+                    meta.put_start_time + put_start_release_timeout_sec_ < now)
+                    processing.push_back(key);
+            }
+            if (due(state.replication_task)) replication.push_back(key);
+            if (due(state.offloading_task)) offloading.push_back(key);
+            if (due(state.promotion_task)) promotion.push_back(key);
+        }
+    }
+
+
+    for (const auto& key : memory_mutation_gate_ ? processing : keys) {
         MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key},
                                     MetadataAccessorRW::AsIs{});
         if (!accessor.InProcessing()) {
@@ -9938,7 +10258,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         }
     }
 
-    for (const auto& key : keys) {
+    for (const auto& key : memory_mutation_gate_ ? replication : keys) {
         MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key},
                                     MetadataAccessorRW::AsIs{});
         if (!accessor.HasReplicationTask()) {
@@ -10024,7 +10344,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         }
     }
 
-    for (const auto& key : keys) {
+    for (const auto& key : memory_mutation_gate_ ? offloading : keys) {
         MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key},
                                     MetadataAccessorRW::AsIs{});
         if (!accessor.IsPublished()) {
@@ -10043,7 +10363,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         task.reset();
     }
 
-    for (const auto& key : keys) {
+    for (const auto& key : memory_mutation_gate_ ? promotion : keys) {
         MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key},
                                     MetadataAccessorRW::AsIs{});
         if (!accessor.IsPublished()) {
@@ -10088,6 +10408,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
 
 uint64_t MasterService::ReleaseExpiredDiscardedReplicas(
     const std::chrono::system_clock::time_point& now) {
+    auto memory_transaction = EnterMemoryTransaction();
     uint64_t released_cnt = 0;
     std::lock_guard lock(discarded_replicas_mutex_);
     discarded_replicas_.remove_if(
@@ -10115,6 +10436,7 @@ MasterService::NamespaceEvictionResult MasterService::EvictNamespaceMemory(
 
 bool MasterService::BatchEvict(double evict_ratio_target,
                                double evict_ratio_lowerbound) {
+    auto memory_transaction = EnterMemoryTransaction();
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
     const bool allocation_pressure =
@@ -11785,6 +12107,14 @@ MasterService::KvMediaMasks MasterService::KvMediaMasksForMetadata(
 
 void MasterService::OnKvBeforeTearDown(const TenantId& tenant_id,
                                        const route::WriteGuard& guard) {
+    if (memory_mutation_gate_) {
+        memory_ha::ObjectImage image;
+        image.object.tenant_id = tenant_id.value();
+        image.object.key = guard.key();
+        image.removed = true;
+        if (auto* batch=memory_ha::FinishBatch::current) batch->Record(std::move(image));
+        else memory_mutation_gate_->Record(std::move(image));
+    }
     route::ObjectState& state = guard.state();
     const uint8_t announced = state.announced_kv_media;
     state.announced_kv_media = 0;
@@ -11798,6 +12128,9 @@ void MasterService::OnKvBeforeTearDown(const TenantId& tenant_id,
 
 void MasterService::OnKvWriteRelease(const TenantId& tenant_id,
                                      const route::WriteGuard& guard) {
+    if (memory_mutation_gate_ && guard.has_object())
+        CaptureMemoryImage(tenant_id, guard.key(), guard.metadata(),
+                           guard.state());
     if (!kv_events_enabled_ && !kv_track_tenant_epochs_) {
         return;
     }

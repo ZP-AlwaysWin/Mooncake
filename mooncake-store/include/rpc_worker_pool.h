@@ -1,8 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include "memory_parallel_finish.h"
 #include <cstddef>
 #include <memory>
+#include <functional>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -19,6 +21,16 @@ namespace mooncake {
 
 namespace rpc_worker_pool_detail {
 
+enum class PublishKind { Barrier, Reservation, Completion, DiskReport };
+struct PublishScope {
+    explicit PublishScope(PublishKind kind) : kind(kind), previous(current) { current = this; }
+    ~PublishScope() { current = previous; }
+    PublishKind kind;
+    PublishScope* previous;
+    std::function<void()> before_reply;
+    static inline thread_local PublishScope* current = nullptr;
+};
+
 // ylt reports the parameters of a function that takes none as void.
 template <auto Method>
 using HandlerParams = std::conditional_t<
@@ -28,12 +40,12 @@ using HandlerParams = std::conditional_t<
 // A coroutine handler that runs Method on the pool's worker threads. Its
 // parameters are the decayed parameters of Method, which is what coro_rpc
 // deserializes the request into, so the coroutine frame owns them.
-template <auto Method, typename Service,
+template <auto Method, typename Service, bool GateWholeRequest, PublishKind Kind,
           typename Params = HandlerParams<Method>>
 class PooledHandler;
 
-template <auto Method, typename Service, typename... Params>
-class PooledHandler<Method, Service, std::tuple<Params...>> {
+template <auto Method, typename Service, bool GateWholeRequest, PublishKind Kind, typename... Params>
+class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params...>> {
     using Result = ::util::function_return_type_t<decltype(Method)>;
 
    public:
@@ -43,7 +55,66 @@ class PooledHandler<Method, Service, std::tuple<Params...>> {
     async_simple::coro::Lazy<Result> Handle(Params... params) {
         auto result = co_await coro_io::post(
             [&]() -> Result {
-                return (service_.*Method)(std::move(params)...);
+                if constexpr (Kind != PublishKind::Barrier) {
+                    PublishScope scope(Kind);
+                    Result reply = [&] {
+                        if constexpr (Kind==PublishKind::Reservation && sizeof...(Params)==6) {
+                            auto args=std::tie(params...);
+                            if constexpr (requires { std::get<1>(args).front().c_str(); }) {
+                                const auto& conf=std::get<3>(args);
+                                const auto& keys=std::get<1>(args);
+                                const auto& tenant=std::get<5>(args);
+                                if (memory_ha::finish_commit && tenant=="default" && keys.size()<=128 &&
+                                    !conf.group_ids && !conf.session_ids && conf.replica_num==1 &&
+                                    !conf.dfs_replica_num && !conf.nof_replica_num) {
+                                    std::optional<Result> items;
+                                    std::vector<std::string> deferred;
+                                    {
+                                        memory_ha::FinishBatch batch(keys,tenant);
+                                        if (batch.Distinct(keys.size())) {
+                                            batch.only_fresh=true;
+                                            items.emplace((service_.*Method)(params...));
+                                            deferred=std::move(batch.deferred);
+                                        } else batch.CancelBeforeMutation();
+                                    }
+                                    if (items) {
+                                        if (!deferred.empty()) {
+                                            auto guard=service_.EnterMemoryTransaction();
+                                            auto config=conf;
+                                            size_t j=0;
+                                            for (size_t i=0;i<keys.size() && j<deferred.size();++i) {
+                                                if (keys[i]!=deferred[j]) continue;
+                                                config.SetKeyIds(conf,i);
+                                                (*items)[i]=service_.PutStartFenced(std::get<0>(args),keys[i],std::get<2>(args)[i],config,std::get<4>(args)[i],tenant);
+                                                ++j;
+                                            }
+                                            if(j!=deferred.size()) std::_Exit(70);
+                                        }
+                                        return std::move(*items);
+                                    }
+                                }
+                            }
+                        }
+                        if constexpr (Kind==PublishKind::Completion && sizeof...(Params)==5) {
+                            auto args=std::tie(params...);
+                            if constexpr (requires {std::get<1>(args).front().key;}) {
+                                if (memory_ha::finish_commit && std::get<4>(args)=="default" && std::get<1>(args).size()<=128) {
+                                    memory_ha::FinishBatch batch(std::get<1>(args),std::get<4>(args));
+                                    return (service_.*Method)(std::move(params)...);
+                                }
+                            }
+                        }
+                        auto guard = service_.EnterMemoryTransaction();
+                        return (service_.*Method)(std::move(params)...);
+                    }();
+                    if (scope.before_reply) scope.before_reply();
+                    return reply;
+                } else if constexpr (GateWholeRequest && requires { service_.EnterMemoryTransaction(); }) {
+                    auto memory_transaction = service_.EnterMemoryTransaction();
+                    return (service_.*Method)(std::move(params)...);
+                } else {
+                    return (service_.*Method)(std::move(params)...);
+                }
             },
             executor_);
         co_return std::move(result).value();
@@ -77,13 +148,13 @@ class RpcWorkerPool {
 
     // Registers Method under the route key coro_rpc derives from its name,
     // so clients call it exactly as before.
-    template <auto Method, typename Service>
+    template <auto Method, bool GateWholeRequest = true, rpc_worker_pool_detail::PublishKind Kind = rpc_worker_pool_detail::PublishKind::Barrier, auto Route = Method, typename Service>
     void Register(coro_rpc::coro_rpc_server& server, Service& service) {
-        using Handler = rpc_worker_pool_detail::PooledHandler<Method, Service>;
+        using Handler = rpc_worker_pool_detail::PooledHandler<Method, Service, GateWholeRequest, Kind>;
         auto handler =
             std::make_shared<Handler>(service, threads_.get_executor());
         server.register_handler<&Handler::Handle>(handler.get(),
-                                                  coro_rpc::func_id<Method>());
+                                                  coro_rpc::func_id<Route>());
         handlers_.push_back(std::move(handler));
     }
 

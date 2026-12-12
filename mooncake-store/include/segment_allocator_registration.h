@@ -50,6 +50,7 @@ class SegmentAllocatorRegistration {
     SegmentLifetime lifetime_;
 
     friend class AllocatorManager;
+    friend class SegmentManager;
     friend class ScopedNoFSegmentAccess;
     friend class ScopedSegmentAccess;
 };

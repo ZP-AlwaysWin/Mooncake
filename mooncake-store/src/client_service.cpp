@@ -63,6 +63,62 @@
 #include "storage/distributed/distributed_storage_backend.h"
 
 namespace mooncake {
+namespace {
+bool MemoryHaFencedWrites() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MC_MEMORY_HA");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+std::chrono::milliseconds MasterReadRecoveryWindow() {
+    static const auto window = [] {
+        const char* value = std::getenv("MC_HA_READ_RECOVERY_MS");
+        if (!value) return std::chrono::milliseconds{0};
+
+        const std::string_view input(value);
+        int64_t milliseconds = 0;
+        const auto [end, error] = std::from_chars(
+            input.data(), input.data() + input.size(), milliseconds);
+        if (error != std::errc{} || end != input.data() + input.size() ||
+            milliseconds < 0 || milliseconds > 60000) {
+            LOG(WARNING) << "MC_HA_READ_RECOVERY_MS must be between 0 and 60000";
+            return std::chrono::milliseconds{0};
+        }
+        return std::chrono::milliseconds{milliseconds};
+    }();
+    return window;
+}
+
+template <typename T>
+bool IsRetryableMasterRead(const tl::expected<T, ErrorCode>& result) {
+    if (result) return false;
+    switch (result.error()) {
+        case ErrorCode::RPC_FAIL:
+        case ErrorCode::RPC_TIMEOUT:
+        case ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+template <typename T>
+bool IsRetryableMasterRead(
+    const std::vector<tl::expected<T, ErrorCode>>& results) {
+    return std::ranges::any_of(results, [](const auto& result) {
+        return IsRetryableMasterRead(result);
+    });
+}
+
+uint64_t WriteGeneration(const std::vector<Replica::Descriptor>& replicas) {
+    if (replicas.empty()) return 0;
+    uint64_t generation = replicas.front().id;
+    for (const auto& replica : replicas)
+        generation = std::min(generation, replica.id);
+    return generation;
+}
+}  // namespace
 
 std::optional<size_t> GetTransportRegistrationLimit(
     const std::string& protocol) {
@@ -503,6 +559,10 @@ Client::~Client() {
     }
 
     leader_monitor_running_ = false;
+    {
+        std::lock_guard lock(read_recovery_mutex_);
+        read_recovery_cv_.notify_all();
+    }
     if (leader_monitor_thread_.joinable()) {
         leader_monitor_thread_.join();
     }
@@ -878,7 +938,48 @@ ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
 
     current_master_view_ = target_view;
     last_ping_success_.store(true);
+    {
+        std::lock_guard lock(read_recovery_mutex_);
+        ++ready_leader_generation_;
+    }
+    read_recovery_cv_.notify_all();
     return ErrorCode::OK;
+}
+
+template <typename Read>
+auto Client::RetryMasterRead(Read&& read) {
+    const auto window = MasterReadRecoveryWindow();
+    if (!MemoryHaFencedWrites() || window.count() == 0 ||
+        !leader_monitor_running_.load()) {
+        return read();
+    }
+
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + window;
+    std::unique_lock lock(read_recovery_mutex_);
+    auto generation = ready_leader_generation_;
+    lock.unlock();
+
+    auto result = read();
+    while (IsRetryableMasterRead(result)) {
+        const auto now = Clock::now();
+        if (now >= deadline) break;
+
+        lock.lock();
+        // Wake promptly after installing a new view. Also retry periodically
+        // in case an RPC failed transiently and the leader stayed the same.
+        read_recovery_cv_.wait_until(
+            lock, std::min(deadline, now + std::chrono::milliseconds{250}),
+            [&] {
+                return ready_leader_generation_ != generation ||
+                       !leader_monitor_running_.load();
+            });
+        generation = ready_leader_generation_;
+        lock.unlock();
+        if (!leader_monitor_running_.load() || Clock::now() >= deadline) break;
+        result = read();
+    }
+    return result;
 }
 
 void Client::LeaderMonitorThreadMain() {
@@ -1483,9 +1584,11 @@ Client::QueryByRegex(const std::string& str) {
 
 tl::expected<QueryResult, ErrorCode> Client::Query(
     const std::string& object_key) {
-    std::chrono::steady_clock::time_point start_time =
-        std::chrono::steady_clock::now();
-    auto result = master_client_.GetReplicaList(object_key);
+    std::chrono::steady_clock::time_point start_time;
+    auto result = RetryMasterRead([&] {
+        start_time = std::chrono::steady_clock::now();
+        return master_client_.GetReplicaList(object_key);
+    });
     if (!result) {
         return tl::unexpected(result.error());
     }
@@ -1516,9 +1619,11 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
 
 std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
     const std::vector<std::string>& object_keys, const std::string& tenant_id) {
-    std::chrono::steady_clock::time_point start_time =
-        std::chrono::steady_clock::now();
-    auto response = master_client_.BatchGetReplicaList(object_keys, tenant_id);
+    std::chrono::steady_clock::time_point start_time;
+    auto response = RetryMasterRead([&] {
+        start_time = std::chrono::steady_clock::now();
+        return master_client_.BatchGetReplicaList(object_keys, tenant_id);
+    });
 
     // Check if we got the expected number of responses
     if (response.size() != object_keys.size()) {
@@ -2250,6 +2355,32 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         return tl::unexpected(err);
     }
 
+#ifdef MOONCAKE_MEMORY_HA_TEST_HOOKS
+    // Test image only: freeze between acknowledged address reservation and
+    // real data transfer, to inject a leader fault in this otherwise tiny gap.
+    if (MemoryHaFencedWrites() && key.starts_with("__memory_ha_test__/")) {
+        if (const char* value = std::getenv("MC_TEST_AFTER_RESERVE_DELAY_MS")) {
+            const int delay = std::atoi(value);
+            if (delay > 0 && delay <= 15000) {
+                LOG(WARNING) << "MEMORY_HA_TEST_RESERVED key=" << key
+                             << " generation=" << WriteGeneration(*start_result)
+                             << " delay_ms=" << delay;
+                for (const auto& replica : *start_result)
+                    if (replica.is_memory_replica()) {
+                        const auto& d =
+                            replica.get_memory_descriptor().buffer_descriptor;
+                        LOG(WARNING)
+                            << "MEMORY_HA_TEST_ADDRESS replica=" << replica.id
+                            << " endpoint=" << d.transport_endpoint_
+                            << " address=" << d.buffer_address_
+                            << " bytes=" << d.size_;
+                    }
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+            }
+        }
+    }
+#endif
+
     uint64_t shared_kv_allocation_id = 0;
     ReplicaTransferSummary transfer_summary;
     for (const auto& replica : start_result.value()) {
@@ -2348,9 +2479,13 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         DetermineFinalizeDecision(client_cfg, transfer_summary);
 
     if (finalize_decision.end_type.has_value()) {
-        auto end_result = master_client_.PutEnd(
-            ObjectMeta{key, object_checksum, shared_kv_allocation_id},
-            *finalize_decision.end_type);
+        auto end_result =
+            MemoryHaFencedWrites()
+                ? master_client_.PutEndFenced(ObjectMeta{key, object_checksum, shared_kv_allocation_id},
+                                              WriteGeneration(*start_result),
+                                              *finalize_decision.end_type)
+                : master_client_.PutEnd(ObjectMeta{key, object_checksum, shared_kv_allocation_id},
+                                        *finalize_decision.end_type);
         if (!end_result) {
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end put operation: " << err;
@@ -2359,7 +2494,12 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     }
 
     if (finalize_decision.revoke_type.has_value()) {
-        auto revoke_result = master_client_.PutRevoke(
+        auto revoke_result =
+            MemoryHaFencedWrites()
+                ? master_client_.PutRevokeFenced(key,
+                                                 WriteGeneration(*start_result),
+                                                 *finalize_decision.revoke_type)
+                : master_client_.PutRevoke(
             key, *finalize_decision.revoke_type, shared_kv_allocation_id);
         if (!revoke_result) {
             LOG(ERROR) << "Failed to revoke put operation";
@@ -3583,7 +3723,14 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
                 ObjectMeta{group.keys[i], ops[group.indices[i]].object_checksum,
                            ops[group.indices[i]].shared_kv_allocation_id});
         }
-        auto responses = master_client_.BatchPutEnd(object_metas, replica_type);
+        std::vector<uint64_t> generations;
+        for (auto index : group.indices)
+            generations.push_back(WriteGeneration(ops[index].replicas));
+        auto responses =
+            MemoryHaFencedWrites()
+                ? master_client_.BatchPutEndFenced(object_metas, generations,
+                                                   replica_type)
+                : master_client_.BatchPutEnd(object_metas, replica_type);
         if (responses.size() != group.keys.size()) {
             for (size_t idx : group.indices) {
                 finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
@@ -3609,7 +3756,14 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         if (group.keys.empty()) {
             return;
         }
-        auto responses = master_client_.BatchPutRevoke(
+        std::vector<uint64_t> generations;
+        for (auto index : group.indices)
+            generations.push_back(WriteGeneration(ops[index].replicas));
+        auto responses =
+            MemoryHaFencedWrites()
+                ? master_client_.BatchPutRevokeFenced(group.keys, generations,
+                                                      replica_type)
+                : master_client_.BatchPutRevoke(
             group.keys, replica_type,
             CollectSharedKvAllocationIds(ops, group.indices));
         if (responses.size() != group.keys.size()) {
@@ -4503,18 +4657,21 @@ tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
 }
 
 tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
-    auto result = master_client_.ExistKey(key);
+    auto result = RetryMasterRead(
+        [&] { return master_client_.ExistKey(key); });
     return result;
 }
 
 tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
-    auto result = master_client_.ProbeKey(key);
+    auto result = RetryMasterRead(
+        [&] { return master_client_.ProbeKey(key); });
     return result;
 }
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
     const std::vector<std::string>& keys) {
-    auto response = master_client_.BatchExistKey(keys);
+    auto response = RetryMasterRead(
+        [&] { return master_client_.BatchExistKey(keys); });
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {
@@ -4536,7 +4693,8 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchProbeKey(
     const std::vector<std::string>& keys, const GrantLeasePolicy& policy) {
-    auto response = master_client_.BatchProbeKey(keys, policy);
+    auto response = RetryMasterRead(
+        [&] { return master_client_.BatchProbeKey(keys, policy); });
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {

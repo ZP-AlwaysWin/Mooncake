@@ -1,3 +1,4 @@
+#include <cstdlib>
 #pragma once
 
 #include <atomic>
@@ -71,7 +72,8 @@ inline void ApplyRpcTimeoutOverrides(ClientConfig& client_config,
 inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
     bool ha_enabled = false) {
     RpcClientPool::PoolConfig config;
-    if (ha_enabled) {
+    const char* fast_fail = std::getenv("MC_HA_FAST_FAIL");
+    if (ha_enabled || (fast_fail && std::string_view(fast_fail) == "1")) {
         // HA monitor and heartbeat loops own the retry schedule. Keep each
         // attempt bounded so a deleted pod IP that silently drops SYNs cannot
         // block failover on YLT's default 4 x 30-second retry budget.
@@ -296,6 +298,16 @@ class MasterClient {
      * @param replica_type Type of replica (memory or disk)
      * @return tl::expected<void, ErrorCode> indicating success/failure
      */
+    tl::expected<void, ErrorCode> PutEndFenced(const ObjectMeta&, uint64_t,
+                                               ReplicaType);
+    tl::expected<void, ErrorCode> PutRevokeFenced(const std::string&, uint64_t,
+                                                  ReplicaType);
+    std::vector<tl::expected<void, ErrorCode>> BatchPutEndFenced(
+        const std::vector<ObjectMeta>&, const std::vector<uint64_t>&,
+        ReplicaType);
+    std::vector<tl::expected<void, ErrorCode>> BatchPutRevokeFenced(
+        const std::vector<std::string>&, const std::vector<uint64_t>&,
+        ReplicaType);
     [[nodiscard]] tl::expected<void, ErrorCode> PutEnd(
         const ObjectMeta& object_meta, ReplicaType replica_type);
 

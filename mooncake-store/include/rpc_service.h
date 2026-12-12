@@ -23,6 +23,10 @@ namespace mooncake {
 class HttpMetadataServer;
 class WrappedMasterService {
    public:
+    auto EnterMemoryTransaction() {
+        return master_service_.EnterMemoryTransaction();
+    }
+    MasterService& MemoryHaService() { return master_service_; }
     EngramControlResponse EngramControl(const EngramControlRequest& request);
     store::GatherReadDirectory gather_directory;
     void SetBatchOpLogTerminalCallback(
@@ -113,6 +117,81 @@ class WrappedMasterService {
         const uint64_t slice_length, const ReplicateConfig& config,
         const std::string& tenant_id = "default");
 
+    tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStartFenced(
+        const UUID& client, const std::string& key, uint64_t size,
+        const ReplicateConfig& config, const std::string& operation,
+        const std::string& tenant) {
+        if (operation.empty() || operation.size() > 64)
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return master_service_.PutStart(client, key, TenantId(tenant), size,
+                                        config, operation);
+    }
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+    BatchPutStartFenced(const UUID& client,
+                        const std::vector<std::string>& keys,
+                        const std::vector<uint64_t>& sizes,
+                        const ReplicateConfig& config,
+                        const std::vector<std::string>& operations,
+                        const std::string& tenant) {
+        auto transaction = master_service_.EnterMemoryTransaction();
+        using Result =
+            tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+        if (keys.size() != sizes.size() || keys.size() != operations.size() ||
+            !config.ValidSessionIds(keys.size()) ||
+            !config.HasValidKeyHints(keys.size()))
+            return std::vector<Result>(
+                keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        if (auto items = master_service_.TryUniformFencedStart(client, keys, sizes,
+                config, operations, tenant)) return std::move(*items);
+        std::vector<Result> result;
+        result.reserve(keys.size());
+        ReplicateConfig per_key = config;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            per_key.SetKeyIds(config, i);
+            result.push_back(PutStartFenced(client, keys[i], sizes[i], per_key,
+                                            operations[i], tenant));
+        }
+        return result;
+    }
+    tl::expected<void, ErrorCode> PutEndFenced(const UUID& client,
+                                               const ObjectMeta& object,
+                                               uint64_t generation,
+                                               ReplicaType type,
+                                               const std::string& tenant) {
+        return master_service_.FinishMemoryWrite(client,object,TenantId(tenant),type,generation);
+    }
+    tl::expected<void, ErrorCode> PutRevokeFenced(const UUID& client,
+                                                  const std::string& key,
+                                                  uint64_t generation,
+                                                  ReplicaType type,
+                                                  const std::string& tenant) {
+        auto transaction = master_service_.EnterMemoryTransaction();
+        auto valid = master_service_.ValidateMemoryWrite(
+            client, key, TenantId(tenant), generation);
+        return valid ? master_service_.PutRevoke(client, key, TenantId(tenant),
+                                                 type)
+                     : valid;
+    }
+    std::vector<tl::expected<void, ErrorCode>> BatchPutEndFenced(
+        const UUID& client, const std::vector<ObjectMeta>& objects,
+        const std::vector<uint64_t>& generations, ReplicaType type,
+        const std::string& tenant) {
+        return master_service_.BatchFinishMemoryWrite(client,objects,generations,type,TenantId(tenant));
+    }
+    std::vector<tl::expected<void, ErrorCode>> BatchPutRevokeFenced(
+        const UUID& client, const std::vector<std::string>& keys,
+        const std::vector<uint64_t>& generations, ReplicaType type,
+        const std::string& tenant) {
+        auto transaction = master_service_.EnterMemoryTransaction();
+        if (keys.size() != generations.size())
+            return {tl::unexpected(ErrorCode::INVALID_PARAMS)};
+        std::vector<tl::expected<void, ErrorCode>> result;
+        result.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i)
+            result.push_back(
+                PutRevokeFenced(client, keys[i], generations[i], type, tenant));
+        return result;
+    }
     tl::expected<void, ErrorCode> PutEnd(
         const UUID& client_id, const ObjectMeta& object_meta,
         ReplicaType replica_type = ReplicaType::ALL,

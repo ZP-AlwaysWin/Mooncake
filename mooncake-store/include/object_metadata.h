@@ -47,6 +47,10 @@ struct ResolvedSoftPinRequest {
 };
 
 struct ObjectMetadata {
+    // Immutable identity of the original allocation, retained after RAM
+    // eviction.
+    uint64_t memory_ha_write_generation{0};
+    std::string memory_ha_operation_id;
     struct SoftPinEvaluation {
         bool active{false};
         int metric_delta{0};

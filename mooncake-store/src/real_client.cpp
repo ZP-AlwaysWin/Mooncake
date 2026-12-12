@@ -1,3 +1,4 @@
+#include "ha_ssd_generation.h"
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -4107,7 +4108,10 @@ RealClient::DiskReadHealResult RealClient::heal_disk_replica_for_read(
     // as the eviction precondition, so a replica replaced between our query
     // and the verify survives and the re-query discovers it.
     request.replica_ids = std::vector<uint64_t>{local_disk_replica.id};
-    auto verify = client_requester_->verify_disk_replica(endpoint, request);
+    // A missing versioned physical object must not evict another generation.
+    const auto [plain_endpoint, version] = memory_ha::DecodeDiskEndpoint(endpoint);
+    if (!version.empty()) return DiskReadHealResult::kUnknown;
+    auto verify = client_requester_->verify_disk_replica(plain_endpoint, request);
     if (!verify) {
         return DiskReadHealResult::kUnknown;
     }
@@ -10117,12 +10121,13 @@ bool RealClient::can_use_pinned_restore_arena(
 
 tl::expected<std::unique_ptr<RealClient::OffloadRestoreLease>, ErrorCode>
 RealClient::restore_offload_objects(
-    const std::string &target_rpc_service_addr,
+    const std::string &descriptor_endpoint,
     const std::vector<std::string> &keys,
     const std::vector<int64_t> &restore_sizes,
     const std::unordered_map<std::string, std::vector<Slice>> &objects,
     bool allow_pinned, const std::vector<int64_t> *value_offsets,
     const std::vector<int64_t> *object_sizes) {
+    const auto [target_rpc_service_addr, version] = memory_ha::DecodeDiskEndpoint(descriptor_endpoint);
     if (keys.size() != restore_sizes.size() ||
         (value_offsets != nullptr && value_offsets->size() != keys.size()) ||
         (object_sizes != nullptr && object_sizes->size() != keys.size()) ||
@@ -10135,7 +10140,7 @@ RealClient::restore_offload_objects(
         allow_pinned &&
         can_use_pinned_restore_arena(target_rpc_service_addr, objects);
 
-    const TenantId tenant_id(client_->tenant_id());
+    const TenantId tenant_id(memory_ha::DiskScope(std::string(client_->tenant_id()),version));
     std::vector<std::string> storage_keys;
     storage_keys.reserve(keys.size());
     for (const auto &key : keys) {

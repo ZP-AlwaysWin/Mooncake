@@ -7,6 +7,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_set>
 
 #include <glog/logging.h>
 #include <ylt/util/tl/expected.hpp>
@@ -89,6 +90,29 @@ void ViewChangeWatchCallback(void* context, const char* /*key*/,
 // use-after-free. Mirroring the oplog notifier's policy, the guard therefore
 // only deletes the state when the stop wait SUCCEEDS; on timeout/failure it
 // intentionally LEAKS the state (and logs a warning) to avoid UAF.
+class PrefixWatchSlot {
+   public:
+    explicit PrefixWatchSlot(const std::string& prefix) : prefix_(prefix) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        owner_ = prefixes_.insert(prefix_).second;
+    }
+    ~PrefixWatchSlot() {
+        if (owner_) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            prefixes_.erase(prefix_);
+        }
+    }
+    PrefixWatchSlot(const PrefixWatchSlot&) = delete;
+    PrefixWatchSlot& operator=(const PrefixWatchSlot&) = delete;
+    bool owns_watch() const { return owner_; }
+
+   private:
+    const std::string& prefix_;
+    bool owner_ = false;
+    static inline std::mutex mutex_;
+    static inline std::unordered_set<std::string> prefixes_;
+};
+
 class PrefixWatchGuard {
    public:
     PrefixWatchGuard(std::string prefix, ViewChangeWatchState* state)
@@ -418,16 +442,26 @@ EtcdLeaderCoordinator::WaitForViewChange(
         return tl::make_unexpected(err);
     }
 
-    // LIMITATION: prefix watches are keyed globally by prefix in the etcd Go
-    // wrapper (storePrefixWatchCtx is a map<prefix, ...>). Because every waiter
-    // here watches the same `master_view_key_` prefix, only a SINGLE waiter per
-    // process per prefix is supported: a second concurrent WaitForViewChange on
-    // the same prefix would collide on that registration. The intended
-    // deployment model is one waiter per process/prefix, which holds for the
-    // store client. Revisit (e.g. per-waiter watch IDs) if multiple
-    // same-process clients ever need to watch the same master_view
-    // concurrently.
-    //
+    // The Go wrapper owns exactly one watch per prefix in a process.
+    // Do not cancel a sibling SDK client's active watch. Extra waiters use
+    // one low-frequency view read per second until the owner releases it.
+    PrefixWatchSlot slot(master_view_key_);
+    if (!slot.owns_watch()) {
+        const auto wait_end = std::chrono::steady_clock::now() + timeout;
+        do {
+            auto view = ReadCurrentView();
+            if (!view) return tl::make_unexpected(view.error());
+            if (!IsSameViewVersion(*view, known_version)) {
+                return ViewChangeResult{.changed = true, .timed_out = false,
+                                        .current_view = *view};
+            }
+            std::this_thread::sleep_until(std::min(
+                wait_end, std::chrono::steady_clock::now() + std::chrono::seconds(1)));
+        } while (std::chrono::steady_clock::now() < wait_end);
+        return ViewChangeResult{.changed = false, .timed_out = true,
+                                .current_view = std::nullopt};
+    }
+
     // Arm ONE watch for the whole wait instead of a fresh one per loop
     // iteration. The old per-iteration cycle (new state + arm + guard-destruct
     // with a kWatchStopTimeoutMs stop budget) leaked a ViewChangeWatchState and

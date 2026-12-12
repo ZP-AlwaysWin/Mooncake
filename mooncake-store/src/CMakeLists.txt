@@ -43,6 +43,9 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     eviction/report_observers.cpp
     metadata/lease_eviction_index.cpp
     master_service.cpp
+    native_shadow.cpp
+    memory_mirror_image.cpp
+    volatile_commit.cpp
     promotion_candidate_tracker.cpp
     master_store_backend.cpp
     weight_store_manager.cpp
@@ -965,3 +968,38 @@ if(WITH_STORE_C_SHARED)
     "$<$<CONFIG:Release>:-Wl,-s>")
   install(TARGETS mooncake_store_c DESTINATION lib)
 endif()
+
+# Volatile metadata HA runtime and targeted regression tests.
+foreach(
+  experiment IN
+  ITEMS native_rpc_canary
+        native_shadow_test
+        native_allocator_test
+        native_reject_test
+        memory_reservation_test
+        volatile_commit_test
+        volatile_etcd_test
+        memory_online_test
+        memory_network_master
+        memory_persistent_index_test
+        memory_ha_config_test)
+  add_executable(${experiment} ${experiment}.cpp)
+  target_include_directories(${experiment} PRIVATE ${ALLOCATOR_INCS})
+  target_compile_definitions(${experiment} PRIVATE ${ALLOCATOR_DEFS})
+  target_link_directories(${experiment} PRIVATE ${ALLOCATOR_LIB_DIRS})
+  target_link_libraries(
+    ${experiment}
+    PRIVATE mooncake_store_master cachelib_memory_allocator pthread
+            yalantinglibs::yalantinglibs ${ALLOCATOR_LIBS})
+endforeach()
+
+option(MOONCAKE_MEMORY_HA_TEST_HOOKS
+       "Enable isolated reservation fault injection; never for release images"
+       OFF)
+if(MOONCAKE_MEMORY_HA_TEST_HOOKS)
+  set_source_files_properties(
+    client_service.cpp PROPERTIES COMPILE_DEFINITIONS
+                                  MOONCAKE_MEMORY_HA_TEST_HOOKS)
+endif()
+
+install(TARGETS memory_network_master DESTINATION bin)

@@ -1,6 +1,7 @@
 #include "segment_allocator_registration.h"
 
 #include <utility>
+#include "epoch_address_hook.h"
 
 namespace mooncake {
 
@@ -21,7 +22,7 @@ std::unique_ptr<AllocatedBuffer> SegmentAllocatorRegistration::Allocate(
     if (!IsAllocatable()) {
         return nullptr;
     }
-    auto buffer = allocator_->allocate(size);
+    auto buffer = memory_ha::allocate_epoch ? memory_ha::allocate_epoch(*allocator_, size) : allocator_->allocate(size);
     if (!buffer) {
         return nullptr;
     }

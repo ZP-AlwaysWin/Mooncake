@@ -3,6 +3,7 @@
 #include <atomic>
 #include <boost/functional/hash.hpp>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <shared_mutex>
 #include <string_view>
@@ -22,7 +23,9 @@ class LocalSsdTaskMailbox {
     explicit LocalSsdTaskMailbox(bool enable_offloading);
 
     ErrorCode EnqueueOffload(OffloadTaskItem task, size_t limit);
-    std::vector<OffloadTaskItem> SetOffloadingAndTakePending(bool enabled);
+    void RestoreCommittedOffload(OffloadTaskItem task);
+    std::vector<OffloadTaskItem> SetOffloadingAndTakePending(
+        bool enabled, size_t max_items = std::numeric_limits<size_t>::max());
     bool RemoveOffload(const TenantId& tenant_id, std::string_view key);
 
     ErrorCode EnqueuePromotion(PromotionTaskItem task);
@@ -84,7 +87,9 @@ class LocalSsdManager {
     ErrorCode EnqueueOffload(const UUID& client_id, OffloadTaskItem task,
                              size_t limit);
     tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
-    SetOffloadingAndTakePending(const UUID& client_id, bool enabled);
+    SetOffloadingAndTakePending(const UUID& client_id, bool enabled,
+                                size_t max_items = std::numeric_limits<size_t>::max());
+    ErrorCode RestoreCommittedOffload(const UUID& client_id, OffloadTaskItem task);
     bool RemoveOffload(const UUID& client_id, const TenantId& tenant_id,
                        std::string_view key);
     size_t RemoveOffloadFromAll(const TenantId& tenant_id,

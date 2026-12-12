@@ -37,6 +37,21 @@ TEST(LocalSsdTaskMailboxTest, OffloadsAreTenantScopedDeduplicatedAndLimited) {
     EXPECT_TRUE(mailbox.SetOffloadingAndTakePending(true).empty());
 }
 
+TEST(LocalSsdTaskMailboxTest, CommittedReplaySurvivesFullInboxAndDrainsInBounds) {
+    LocalSsdTaskMailbox box(true);
+    ASSERT_TRUE(box.EnqueueOffload(Offload("t", "a", 1), 1) == ErrorCode::OK);
+    ASSERT_TRUE(box.EnqueueOffload(Offload("t", "b", 2), 1) == ErrorCode::KEYS_ULTRA_LIMIT);
+    box.RestoreCommittedOffload(Offload("t", "b", 2));
+    box.RestoreCommittedOffload(Offload("t", "b", 3));
+    box.RestoreCommittedOffload(Offload("other", "b", 4));
+    auto first = box.SetOffloadingAndTakePending(true, 1);
+    ASSERT_EQ(first.size(), 1u);
+    auto rest = box.SetOffloadingAndTakePending(false, 1);
+    ASSERT_EQ(rest.size(), 2u);
+    EXPECT_EQ(first[0].size + rest[0].size + rest[1].size, 8);
+    EXPECT_TRUE(box.SetOffloadingAndTakePending(true).empty());
+}
+
 TEST(LocalSsdTaskMailboxTest, DisabledOffloadingDrainsPendingTasks) {
     LocalSsdTaskMailbox mailbox(true);
     ASSERT_TRUE(mailbox.EnqueueOffload(Offload("tenant", "key", 1), 10) ==

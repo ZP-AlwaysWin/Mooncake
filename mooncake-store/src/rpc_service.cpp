@@ -1,3 +1,4 @@
+#include "ha_ssd_generation.h"
 #include "rpc_service.h"
 
 #include <cstddef>
@@ -560,6 +561,10 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
                                     const std::vector<uint64_t>& slice_lengths,
                                     const ReplicateConfig& config,
                                     const std::string& tenant_id) {
+    // Keep all keys in one HA transaction, flushing in bounded chunks.
+    // Without this outer scope every nested PutStart performs a separate
+    // quorum commit, making BatchPutStart latency scale with key count.
+    auto memory_transaction = master_service_.EnterMemoryTransaction();
     ScopedVLogTimer timer(1, "BatchPutStart");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
@@ -1865,9 +1870,10 @@ tl::expected<void, ErrorCode> WrappedMasterService::NotifyOffloadSuccess(
     timer.LogRequest("action=notify_offload_success");
 
     for (const auto& task : tasks) {
+        const auto logical=memory_ha::DecodeDiskScope(task.tenant_id).first;
         auto tenant_id =
             ResolveRequestTenantId(master_service_.IsTenantQuotaEnabled()
-                                       ? std::string_view(task.tenant_id)
+                                       ? std::string_view(logical)
                                        : TenantId::kDefaultValue);
         if (!tenant_id) {
             auto result = tl::expected<void, ErrorCode>(

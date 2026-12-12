@@ -1,4 +1,6 @@
 #include "master_client.h"
+#include "random.h"
+#include <thread>
 
 #include <async_simple/coro/FutureAwaiter.h>
 #include <async_simple/coro/Lazy.h>
@@ -22,6 +24,39 @@ namespace mooncake {
 template <auto Method>
 struct RpcNameTraits;
 
+template <>
+struct RpcNameTraits<&WrappedMasterService::PutStartFenced> {
+    static constexpr const char* value = "PutStartFenced";
+};
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchPutStartFenced> {
+    static constexpr const char* value = "BatchPutStartFenced";
+};
+namespace {
+bool UseMemoryHA() {
+    const char* value = std::getenv("MC_MEMORY_HA");
+    return value && std::string_view(value) == "1";
+}
+bool RetryMemoryRpc(ErrorCode error) {
+    return error == ErrorCode::RPC_FAIL || error == ErrorCode::RPC_TIMEOUT;
+}
+}  // namespace
+template <>
+struct RpcNameTraits<&WrappedMasterService::PutEndFenced> {
+    static constexpr const char* value = "PutEndFenced";
+};
+template <>
+struct RpcNameTraits<&WrappedMasterService::PutRevokeFenced> {
+    static constexpr const char* value = "PutRevokeFenced";
+};
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchPutEndFenced> {
+    static constexpr const char* value = "BatchPutEndFenced";
+};
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchPutRevokeFenced> {
+    static constexpr const char* value = "BatchPutRevokeFenced";
+};
 template <>
 struct RpcNameTraits<&store::GatherReadDirectory::Publish> {
     static constexpr const char* value = "PublishGatherEndpoint";
@@ -861,6 +896,21 @@ MasterClient::PutStart(const std::string& key,
         total_slice_length += slice_length;
     }
 
+    if (UseMemoryHA()) {
+        const auto operation = UuidToString(generate_uuid());
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (true) {
+            auto result = invoke_rpc<&WrappedMasterService::PutStartFenced,
+                                     std::vector<Replica::Descriptor>>(
+                client_id_, key, total_slice_length, config, operation,
+                tenant_id_.value());
+            if (result || !RetryMemoryRpc(result.error()) ||
+                std::chrono::steady_clock::now() >= deadline)
+                return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
     auto result = invoke_rpc<&WrappedMasterService::PutStart,
                              std::vector<Replica::Descriptor>>(
         client_id_, key, total_slice_length, config, tenant_id_.value());
@@ -886,6 +936,27 @@ MasterClient::BatchPutStart(
         total_slice_lengths.emplace_back(total_slice_length);
     }
 
+    if (UseMemoryHA()) {
+        std::vector<std::string> operations;
+        for (size_t i = 0; i < keys.size(); ++i)
+            operations.push_back(UuidToString(generate_uuid()));
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (true) {
+            auto result =
+                invoke_batch_rpc<&WrappedMasterService::BatchPutStartFenced,
+                                 std::vector<Replica::Descriptor>>(
+                    keys.size(), client_id_, keys, total_slice_lengths, config,
+                    operations, tenant_id_.value());
+            if (std::none_of(result.begin(), result.end(),
+                             [](const auto& item) {
+                                 return !item && RetryMemoryRpc(item.error());
+                             }) ||
+                std::chrono::steady_clock::now() >= deadline)
+                return result;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
     auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutStart,
                                    std::vector<Replica::Descriptor>>(
         keys.size(), client_id_, keys, total_slice_lengths, config,
@@ -894,6 +965,50 @@ MasterClient::BatchPutStart(
     return result;
 }
 
+tl::expected<void, ErrorCode> MasterClient::PutEndFenced(
+    const ObjectMeta& object, uint64_t generation, ReplicaType type) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (true) {
+        auto result = invoke_rpc<&WrappedMasterService::PutEndFenced, void>(
+            client_id_, object, generation, type, tenant_id_.value());
+        if (result ||
+            (result.error() != ErrorCode::RPC_FAIL &&
+             result.error() != ErrorCode::RPC_TIMEOUT) ||
+            std::chrono::steady_clock::now() >= deadline)
+            return result;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+tl::expected<void, ErrorCode> MasterClient::PutRevokeFenced(
+    const std::string& key, uint64_t generation, ReplicaType type) {
+    return invoke_rpc<&WrappedMasterService::PutRevokeFenced, void>(
+        client_id_, key, generation, type, tenant_id_.value());
+}
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEndFenced(
+    const std::vector<ObjectMeta>& objects,
+    const std::vector<uint64_t>& generations, ReplicaType type) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (true) {
+        auto result =
+            invoke_batch_rpc<&WrappedMasterService::BatchPutEndFenced, void>(
+                objects.size(), client_id_, objects, generations, type,
+                tenant_id_.value());
+        if (std::none_of(result.begin(), result.end(),
+                         [](const auto& item) {
+                             return !item && RetryMemoryRpc(item.error());
+                         }) ||
+            std::chrono::steady_clock::now() >= deadline)
+            return result;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevokeFenced(
+    const std::vector<std::string>& keys,
+    const std::vector<uint64_t>& generations, ReplicaType type) {
+    return invoke_batch_rpc<&WrappedMasterService::BatchPutRevokeFenced, void>(
+        keys.size(), client_id_, keys, generations, type, tenant_id_.value());
+}
 tl::expected<void, ErrorCode> MasterClient::PutEnd(
     const ObjectMeta& object_meta, ReplicaType replica_type) {
     ScopedVLogTimer timer(1, "MasterClient::PutEnd");

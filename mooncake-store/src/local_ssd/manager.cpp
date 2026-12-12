@@ -26,16 +26,26 @@ ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
     return ErrorCode::OK;
 }
 
+void LocalSsdTaskMailbox::RestoreCommittedOffload(OffloadTaskItem task) {
+    // Store heartbeats drain only the leader. A follower can also retain
+    // delivered but unfinished work until it applies the completion image.
+    auto key = TenantId(task.tenant_id).MakeScopedKey(task.key);
+    MutexLocker lock(&mutex_);
+    pending_offloads_.insert_or_assign(std::move(key), std::move(task));
+}
+
 std::vector<OffloadTaskItem> LocalSsdTaskMailbox::SetOffloadingAndTakePending(
-    bool enabled) {
+    bool enabled, size_t max_items) {
     MutexLocker lock(&mutex_);
     enable_offloading_ = enabled;
     std::vector<OffloadTaskItem> tasks;
-    tasks.reserve(pending_offloads_.size());
-    for (auto& [_, task] : pending_offloads_) {
-        tasks.push_back(std::move(task));
+    const auto count = enabled ? std::min(max_items, pending_offloads_.size())
+                               : pending_offloads_.size();
+    tasks.reserve(count);
+    for (auto it = pending_offloads_.begin(); tasks.size() < count;) {
+        tasks.push_back(std::move(it->second));
+        it = pending_offloads_.erase(it);
     }
-    pending_offloads_.clear();
     return tasks;
 }
 
@@ -226,14 +236,22 @@ ErrorCode LocalSsdManager::EnqueueOffload(const UUID& client_id,
     return client->record->mailbox.EnqueueOffload(std::move(task), limit);
 }
 
+ErrorCode LocalSsdManager::RestoreCommittedOffload(const UUID& client_id,
+                                                   OffloadTaskItem task) {
+    auto client = FindClient(client_id);
+    if (!client) return ErrorCode::SEGMENT_NOT_FOUND;
+    client->record->mailbox.RestoreCommittedOffload(std::move(task));
+    return ErrorCode::OK;
+}
+
 tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
 LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
-                                             bool enabled) {
+                                             bool enabled, size_t max_items) {
     auto client = FindClient(client_id);
     if (!client) {
         return tl::unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
-    return client->record->mailbox.SetOffloadingAndTakePending(enabled);
+    return client->record->mailbox.SetOffloadingAndTakePending(enabled, max_items);
 }
 
 bool LocalSsdManager::RemoveOffload(const UUID& client_id,

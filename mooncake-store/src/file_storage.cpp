@@ -1,3 +1,4 @@
+#include "ha_ssd_generation.h"
 #include "file_storage.h"
 
 #include <fcntl.h>
@@ -818,7 +819,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         for (const auto& storage_key : keys) {
             const auto it = task_by_storage_key.find(storage_key);
             if (it != task_by_storage_key.end()) {
-                storage_keys_by_tenant[it->second.tenant_id].push_back(
+                storage_keys_by_tenant[memory_ha::DecodeDiskScope(it->second.tenant_id).first].push_back(
                     storage_key);
             }
         }

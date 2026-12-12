@@ -1,4 +1,6 @@
 #pragma once
+#include "memory_mirror_image.h"
+#include "memory_mutation_gate.h"
 
 #include <algorithm>
 #include <array>
@@ -120,6 +122,45 @@ class MasterService {
     using BatchOpLogWriterFactory =
         std::function<std::unique_ptr<OrderedOpLogWriter>(
             OrderedOpLogWriterConfig, OrderedOpLogWriter::WriteBatchFn)>;
+
+    // Experimental in-process warm-index prototype. Not connected to RPC or
+    // leader election; callers must not use this as a production HA mode.
+    tl::expected<memory_ha::ObjectImage, ErrorCode> ExportMemoryMirrorObject(
+        const std::string& key, const TenantId& tenant);
+    tl::expected<void, ErrorCode> ApplyMemoryMirrorImage(
+        const memory_ha::ObjectImage& image, bool completion_only = false);
+    tl::expected<void, ErrorCode> ApplyMemoryCompletion(
+        const memory_ha::ObjectImage& image);
+    tl::expected<void, ErrorCode> ValidateMemoryWrite(const UUID&,
+                                                      const std::string&,
+                                                      const TenantId&,
+                                                      uint64_t);
+    void ConfigureMemoryReplication(
+        std::shared_ptr<memory_ha::MutationGate> gate);
+    std::optional<memory_ha::MutationGate::Scope> EnterMemoryTransaction()
+        const;
+    memory_ha::CatalogImage ExportMemoryCatalog();
+    bool ApplyMemoryReadLease(const memory_ha::ObjectImage& image);
+    bool InstallMemoryQuarantine(const memory_ha::QuarantineImage& image);
+    uint64_t MemoryReplicaIdFloor() const;
+    bool EligibleFreshKeys(const std::vector<std::string>&, const TenantId&);
+    bool AdvanceMirrorFloor(const memory_ha::CatalogImage&);
+    bool ApplyMemoryCatalog(const memory_ha::CatalogImage& catalog);
+    memory_ha::ObjectImage MakeMemoryImage(const TenantId&, const std::string&,
+                                           const ObjectMetadata&,
+                                           const route::ObjectState&) const;
+    void CaptureMemoryImage(const TenantId&, const std::string&,
+                            const ObjectMetadata&,
+                            const route::ObjectState&) const;
+    bool MemoryReplicationConfigured() const {
+        return memory_replication_enabled_;
+    }
+    bool BeginMemoryReplica();
+    tl::expected<void, ErrorCode> InstallMemoryMirrorSegment(
+        const Segment& segment, const UUID& owner);
+    tl::expected<void, ErrorCode> ApplyMemoryMirrorObject(
+        const StandbyObjectEntry& entry, bool remove = false);
+    bool ActivateMemoryReplica(ViewVersionId term);
 
     MasterService();
     MasterService(const MasterServiceConfig& config);
@@ -442,9 +483,15 @@ class MasterService {
      *         ErrorCode::NO_AVAILABLE_HANDLE if allocation fails,
      *         ErrorCode::INVALID_PARAMS if slice size is invalid
      */
+    using PutBatchResult = std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>;
+    std::optional<PutBatchResult> TryUniformFencedStart(const UUID& client,
+        const std::vector<std::string>& keys, const std::vector<uint64_t>& sizes,
+        const ReplicateConfig& cfg, const std::vector<std::string>& ops, const std::string& tenant);
+
     auto PutStart(const UUID& client_id, const std::string& key,
                   const TenantId& tenant_id, const uint64_t slice_length,
-                  const ReplicateConfig& config)
+                  const ReplicateConfig& config,
+                  const std::string& memory_operation_id = {})
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
     /**
@@ -453,6 +500,13 @@ class MasterService {
      * @return ErrorCode::OK on success, ErrorCode::OBJECT_NOT_FOUND if not
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
+    std::vector<tl::expected<void,ErrorCode>> BatchFinishMemoryWrite(
+        const UUID&, const std::vector<ObjectMeta>&, const std::vector<uint64_t>&,
+        ReplicaType, const TenantId&);
+    auto FinishMemoryWrite(const UUID& client_id, const ObjectMeta& object_meta,
+                           const TenantId& tenant_id, ReplicaType replica_type,
+                           std::optional<uint64_t> generation)
+        -> tl::expected<void,ErrorCode>;
     auto PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                 const TenantId& tenant_id, ReplicaType replica_type)
         -> tl::expected<void, ErrorCode>;
@@ -724,6 +778,11 @@ class MasterService {
      * @return ErrorCode::OK on success, ErrorCode::INTERNAL_ERROR if the client
      *         ping queue is full
      */
+    // A serving memory-HA term is fixed for this process lifetime. Liveness
+    // has its own synchronized registry; never queue it behind index replay.
+    ClientStatus RefreshMemoryHaHeartbeat(const UUID& client_id) {
+        return client_sessions_.Ping(client_id);
+    }
     auto Ping(const UUID& client_id) -> tl::expected<PingResponse, ErrorCode>;
 
     /**
@@ -1106,6 +1165,8 @@ class MasterService {
     void StopHttpMetadataCleanup();
 
    private:
+    tl::expected<void,ErrorCode> FinishMemoryWriteLocked(
+        const UUID&, const ObjectMeta&, const TenantId&, ReplicaType, std::optional<uint64_t>);
     // Lifecycle wrapper around the restore implementation: performs the
     // {Constructed, Ready, Failed} -> Recovering -> {Ready, Failed}
     // transitions so a promotion restore has an explicit lifecycle
@@ -1215,7 +1276,8 @@ class MasterService {
     // handles stale table-wide. Caller owns master_state_mutex_ (shared) while
     // metadata is swept.
     tl::expected<void, ErrorCode> ClearStaleHandles(
-        const std::function<bool(const Replica&)>& is_stale);
+        const std::function<bool(const Replica&)>& is_stale,
+        bool chunked_offboarding = false);
     void OnClientSessionChanged(const ClientSessionEvent& event);
     bool ProcessClientOffboardingJob(ClientOffboardingJob& job);
     // We need to clean up finished tasks periodically to avoid memory leak
@@ -1506,6 +1568,11 @@ class MasterService {
                           bool* dfs_allocation_failed = nullptr)
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
+    class MetadataAccessorRW;
+    tl::expected<void,ErrorCode> ApplyMemoryMirrorObjectImpl(const StandbyObjectEntry& entry,
+        bool remove,const memory_ha::ObjectImage* envelope);
+    tl::expected<void,ErrorCode> RestoreMemoryEnvelope(MetadataAccessorRW& accessor,
+        const TenantId& tenant,const memory_ha::ObjectImage& image);
     // Publishes a new object under the key `accessor` holds, which must hold
     // none.
     auto InsertMetadata(MetadataAccessorRW& accessor, const UUID& client_id,
@@ -1547,6 +1614,10 @@ class MasterService {
     // client's host, resolves the soft pin, the writer's host and the group,
     // and refuses a tenant that is not registered. `action` names the caller
     // in the log.
+    auto PutStartPrepared(const UUID& client_id, const ObjectIdentity& object_id,
+        uint64_t slice_length, const ReplicateConfig& config, const std::string& memory_operation_id,
+        const WriteStartPlan& plan, bool batch_holds_state)
+        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
     auto PrepareWriteStart(const UUID& client_id, const std::string& key,
                            const TenantId& tenant_id, uint64_t slice_length,
                            const ReplicateConfig& config,
@@ -1718,6 +1789,9 @@ class MasterService {
     std::mutex weight_reconciliation_mutex_;
     std::condition_variable weight_reconciliation_cv_;
 
+    std::shared_ptr<memory_ha::MutationGate> memory_mutation_gate_;
+    bool memory_replication_enabled_{false};
+
     // Helper class for accessing metadata with automatic locking and cleanup
     //
     // Resolves the namespace of `object_id` and write-holds the key for the
@@ -1872,13 +1946,35 @@ class MasterService {
 
     class MetadataAccessorRO {
        public:
-        // Reads the object without copying its identity, which a batch read
-        // would otherwise pay for once per key.
+        // Lease replication happens in the destructor. Own the identity:
+        // callers may pass a temporary ObjectIdentity which is destroyed at
+        // the end of the constructor expression, before this guard is released.
         MetadataAccessorRO(const MasterService* service,
                            const TenantId& tenant_id,
                            const std::string& user_key)
             : ns_(service->namespaces_.Lookup(tenant_id)),
-              guard_(Hold(ns_, user_key)) {}
+              service_(service),
+              tenant_(tenant_id),
+              key_(user_key),
+              guard_(Hold(ns_, user_key)) {
+            if (guard_ && service_->memory_mutation_gate_) {
+                SpinLocker lock(&guard_->metadata().lock);
+                initial_lease_ = guard_->metadata().lease_->ExpiresAt();
+            }
+        }
+        ~MetadataAccessorRO() {
+            if (guard_ && initial_lease_) {
+                bool changed;
+                {
+                    SpinLocker lock(&guard_->metadata().lock);
+                    changed = *initial_lease_ !=
+                              guard_->metadata().lease_->ExpiresAt();
+                }
+                if (changed)
+                    service_->CaptureMemoryImage(
+                        tenant_, key_, guard_->metadata(), guard_->state());
+            }
+        }
         MetadataAccessorRO(const MasterService* service,
                            const ObjectIdentity& object_id)
             : MetadataAccessorRO(service, object_id.tenant_id,
@@ -1929,6 +2025,10 @@ class MasterService {
         }
 
         const metadata::Namespace* ns_;
+        const MasterService* service_;
+        const TenantId tenant_;
+        const std::string key_;
+        std::optional<std::chrono::system_clock::time_point> initial_lease_;
         std::optional<route::ReadGuard> guard_;
     };
 

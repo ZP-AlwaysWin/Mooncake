@@ -1,0 +1,79 @@
+#include "master_service.h"
+#include "memory_mirror_image.h"
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+using namespace mooncake;
+#define VERIFY(x)                               \
+    do {                                        \
+        if (!(x)) throw std::runtime_error(#x); \
+    } while (0)
+int main() {
+    constexpr size_t capacity = 16 * 1024 * 1024;
+    auto region = std::unique_ptr<void, decltype(&free)>(
+        std::aligned_alloc(4096, capacity), free);
+    VERIFY(region);
+    auto cfg = MasterServiceConfig::builder()
+                   .set_memory_allocator(BufferAllocatorType::OFFSET)
+                   .build();
+    cfg.enable_oplog = false;
+    cfg.offload_config.enable_offload = false;
+    MasterService primary(cfg), standby(cfg);
+    primary.MarkReadyForServing();
+    primary.ActivateServing();
+    VERIFY(standby.BeginMemoryReplica());
+    UUID store{1, 2}, writer{3, 4};
+    Segment segment;
+    segment.id = {5, 6};
+    segment.name = "192.0.2.1:43001";
+    segment.te_endpoint = segment.name;
+    segment.base = reinterpret_cast<uintptr_t>(region.get());
+    segment.size = capacity;
+    segment.protocol = "tcp";
+    VERIFY(primary.MountSegment(segment, store));
+    VERIFY(standby.InstallMemoryMirrorSegment(segment, store));
+    ReplicateConfig config;
+    auto start = primary.PutStart(writer, "inflight", TenantId::Default(),
+                                  256 * 1024, config);
+    VERIFY(start && start->size() == 1);
+    const auto address = start->front()
+                             .get_memory_descriptor()
+                             .buffer_descriptor.buffer_address_;
+    auto image =
+        primary.ExportMemoryMirrorObject("inflight", TenantId::Default());
+    VERIFY(image && image->processing &&
+           image->object.metadata.client_id == writer);
+    VERIFY(image->object.metadata.replicas.front().status ==
+           ReplicaStatus::PROCESSING);
+    VERIFY(standby.ApplyMemoryMirrorImage(*image));
+    // Repeated state updates must preserve the same reservation, not allocate
+    // an unrelated address or make a PROCESSING replica readable.
+    VERIFY(standby.ApplyMemoryMirrorImage(*image));
+    VERIFY(!standby.GetReplicaList("inflight", TenantId::Default()));
+    VERIFY(standby.ActivateMemoryReplica(10));
+    auto other = standby.PutStart(writer, "after-promotion",
+                                  TenantId::Default(), 256 * 1024, config);
+    VERIFY(other);
+    const auto other_address = other->front()
+                                   .get_memory_descriptor()
+                                   .buffer_descriptor.buffer_address_;
+    VERIFY(address + 256 * 1024 <= other_address ||
+           other_address + 256 * 1024 <= address);
+    // Simulate the in-flight Store write completing after metadata handoff.
+    std::memset(reinterpret_cast<void*>(address), 0x5a, 256 * 1024);
+    VERIFY(!standby.PutEnd(UUID{99, 99}, "inflight", TenantId::Default(),
+                           ReplicaType::MEMORY));
+    VERIFY(standby.PutEnd(writer, "inflight", TenantId::Default(),
+                          ReplicaType::MEMORY));
+    auto ready = standby.GetReplicaList("inflight", TenantId::Default());
+    VERIFY(ready && ready->replicas.size() == 1);
+    auto read_address = ready->replicas.front()
+                            .get_memory_descriptor()
+                            .buffer_descriptor.buffer_address_;
+    VERIFY(read_address == address);
+    for (size_t i = 0; i < 256 * 1024; ++i)
+        VERIFY(reinterpret_cast<unsigned char*>(read_address)[i] == 0x5a);
+    std::cout << "PASS pending PutStart reservation survives warm handoff; "
+                 "wrong writer rejected; late completion preserves payload; no "
+                 "address overlap\n";
+}

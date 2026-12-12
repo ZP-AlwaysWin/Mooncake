@@ -406,6 +406,8 @@ class SegmentManager {
      * @brief Get RAII-style access to segment management operations
      * @return ScopedSegmentAccess object that holds the lock
      */
+    std::unique_ptr<AllocatedBuffer> BindRestoredRam(std::string_view endpoint,
+        uintptr_t address, size_t size, uint64_t generation, bool pending);
     ScopedSegmentAccess getSegmentAccess() {
         return ScopedSegmentAccess(this, segment_mutex_);
     }
