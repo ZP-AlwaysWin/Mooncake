@@ -27,4 +27,3 @@ inline std::pair<std::string, std::string> DecodeDiskEndpoint(const std::string&
 inline std::function<std::string(const std::string&,const std::string&)> disk_generation;
 inline std::function<bool(const std::string&,const std::string&)> retire_disk_generation;
 }
-
