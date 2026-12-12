@@ -375,11 +375,12 @@ int main(int argc, char** argv) {
     struct Grants {
         uint64_t term = 0;
         std::vector<EtcdCommitAuthority::Window> windows;
+        std::optional<uint64_t> unissued;
     };
     struct GrantLane {std::mutex mu; std::map<std::string,Grants> grants;};
     std::array<GrantLane,128> grant_lanes;
     struct RegionRef { std::weak_ptr<MemoryRangeAllocator> region; std::string id; uint64_t term=0; EtcdCommitAuthority::Window w{}; };
-    std::atomic<uint64_t> range_grants{}, range_allocs{}, skipped_waits{};
+    std::atomic<uint64_t> range_grants{}, range_allocs{}, skipped_waits{}, exhausted_grants_skipped{};
     if (address_mode == "range") {
         allocate_epoch = [&](BufferAllocatorBase& base, size_t size) -> std::unique_ptr<AllocatedBuffer> {
             auto* a = dynamic_cast<MemoryRangeAllocator*>(&base);
@@ -412,7 +413,15 @@ int main(int argc, char** argv) {
                     return buf;
                 }
             }
-            auto w = authority.Grant(id, a->capacity(), size, epoch, true);
+            // This bound only covers never-issued bytes. Holes in this term's
+            // existing windows were checked above and remain reusable.
+            if (local.unissued && size > *local.unissued) {
+                ++exhausted_grants_skipped;
+                return {};
+            }
+            std::optional<uint64_t> remaining;
+            auto w = authority.Grant(id, a->capacity(), size, epoch, true, &remaining);
+            if (remaining) local.unissued = remaining;
             if (!w) return {};
             local.windows.push_back(*w);ref.term=epoch;ref.w=*w;
             ++range_grants;
@@ -1107,6 +1116,7 @@ int main(int argc, char** argv) {
                      << "\nmemory_ha_merged_batches_total " << merged_batches.load()
                      << "\nmemory_ha_merged_images_total " << merged_images.load()
                      << "\nmemory_ha_range_grants_total " << range_grants.load()
+                     << "\nmemory_ha_exhausted_grants_skipped_total " << exhausted_grants_skipped.load()
                      << "\nmemory_ha_range_allocations_total " << range_allocs.load()
                      << "\nmemory_ha_address_waits_skipped_total " << skipped_waits.load()
                      << "\nmemory_ha_packed_frames_total " << packed_frames.load()

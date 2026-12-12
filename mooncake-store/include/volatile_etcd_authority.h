@@ -49,7 +49,9 @@ class EtcdCommitAuthority final : public CommitAuthority {
     }
     using Window = std::pair<uint64_t,uint64_t>;
     std::optional<Window> Grant(const std::string& identity, uint64_t capacity,
-                                uint64_t need, uint64_t term, bool reserve_for_successor = false) {
+                                uint64_t need, uint64_t term, bool reserve_for_successor = false,
+                                std::optional<uint64_t>* unissued = nullptr) {
+        if (unissued) unissued->reset();
         if (!term || !need || need > capacity) return {};
         const auto key = cursor_key_ + "_address_grants/" + identity;
         std::string prior;
@@ -83,7 +85,11 @@ class EtcdCommitAuthority final : public CommitAuthority {
             }
             if (origin == std::to_string(term)) limit -= capacity / 16;
         }
-        if (begin > limit || need > limit - begin) return {};
+        if (begin > limit) return {};
+        if (need > limit - begin) {
+            if (unissued) *unissued = limit - begin;
+            return {};
+        }
         const auto end = begin + std::min(limit - begin,
                                           std::max<uint64_t>(need, 64ULL << 20));
         txn.compares.push_back({leader_key_, KvCompareKind::kCreateRevisionEquals,
@@ -92,6 +98,7 @@ class EtcdCommitAuthority final : public CommitAuthority {
                                  KvCompareKind::kKeyNotExists,prior,0});
         txn.puts.push_back({key,struct_pack::serialize<std::string>(Window{capacity,end})});
         if (backend_->TxnWithResult(txn).status != KvWriteStatus::kCommitted) return {};
+        if (unissued) *unissued = limit - end;
         return Window{begin,end};
     }
     bool LoadDiskGenerations(std::unordered_map<std::string,std::string>& output) {

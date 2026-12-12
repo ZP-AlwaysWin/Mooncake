@@ -94,6 +94,16 @@ int main(int argc, char** argv) {
     MasterService a(config), b(config), c(config);
     VERIFY(a.BeginMemoryReplica() && b.BeginMemoryReplica() &&
            c.BeginMemoryReplica());
+    // Exhaustion of unissued bytes is definitive for this term. Malformed
+    // requests and uncertain etcd results must not poison the local bound.
+    std::optional<uint64_t> unissued;
+    auto grant = authority.Grant("bounded-test", 1600, 100, term, true, &unissued);
+    VERIFY(grant && grant->first == 0 && grant->second == 1500);
+    VERIFY(unissued && *unissued == 0);
+    VERIFY(!authority.Grant("bounded-test", 1600, 8, term, true, &unissued));
+    VERIFY(unissued && *unissued == 0);
+    VERIFY(!authority.Grant("bounded-test", 1600, 0, term, true, &unissued));
+    VERIFY(!unissued);
     size_t optimized_completions = 0;
     CommittedImageIndex b_index, c_index;
     NativeImageApplier b_applier(b, 4), c_applier(c, 1);
