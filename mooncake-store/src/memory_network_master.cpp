@@ -976,7 +976,9 @@ int main(int argc, char** argv) {
             const bool fresh_start=fold && kind==Kind::Reservation && images.empty() &&
                 struct_pack::serialize<std::string>(catalog.regions,catalog.disks)==prior_topology;
             bool unchanged=images.empty() && bytes==prior_catalog;
-            if (!scope && !FinishBatch::current && unchanged && gate->ClosingOuterScope()) {
+            const bool ram_eviction = !scope && !FinishBatch::current &&
+                RamEvictionPublicationScope::Active();
+            if (!ram_eviction && !scope && !FinishBatch::current && unchanged && gate->ClosingOuterScope()) {
                 const uint64_t ticket=submitted, epoch=term.load();
                 if (MutationGate::after_unlock) std::_Exit(70);
                 MutationGate::after_unlock=[&,ticket,epoch] {
@@ -989,7 +991,7 @@ int main(int argc, char** argv) {
             }
             if (!fresh_start && (!images.empty() || bytes != prior_catalog)) {
                 const auto topology = struct_pack::serialize<std::string>(catalog.regions, catalog.disks);
-                const auto group = pack_commits && scope
+                const auto group = pack_commits && (scope || ram_eviction)
                     ? 1
                     : (topology == prior_topology && kind == Kind::Reservation ? int(kind) : 0);
                 const auto ticket = publisher.Submit({std::move(catalog), std::move(images)},
@@ -999,6 +1001,7 @@ int main(int argc, char** argv) {
                 prior_catalog = bytes;
                 prior_topology = topology;
             }
+            if (ram_eviction && !gate->ClosingOuterScope()) return true;
             if (kind == Kind::Reservation || kind == Kind::DiskReport || kind == Kind::Completion || kind == Kind::ReadLease) {
                 const auto ticket = submitted;
                 const auto reply_epoch = term.load();

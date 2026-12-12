@@ -10436,6 +10436,13 @@ MasterService::NamespaceEvictionResult MasterService::EvictNamespaceMemory(
 
 bool MasterService::BatchEvict(double evict_ratio_target,
                                double evict_ratio_lowerbound) {
+    static const bool group_ram_eviction = [] {
+        const char* setting = std::getenv("MC_MEMORY_HA_GROUP_RAM_EVICTION");
+        return setting && std::string_view(setting) == "1";
+    }();
+    memory_ha::RamEvictionPublicationScope publication_scope(
+        group_ram_eviction && memory_replication_enabled_ && !enable_oplog_ &&
+        !offload_config_.ShouldOffloadOnEvict());
     auto memory_transaction = EnterMemoryTransaction();
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.

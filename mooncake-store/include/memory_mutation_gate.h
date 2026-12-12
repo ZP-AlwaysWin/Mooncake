@@ -11,6 +11,23 @@
 #include <utility>
 
 namespace mooncake::memory_ha {
+// Only the synchronous RAM reclaimer may defer its intermediate publication
+// barriers. The exclusive transaction still owns allocator admission until
+// its final ordered ticket is fully applied and the leadership check passes.
+class RamEvictionPublicationScope {
+   public:
+    explicit RamEvictionPublicationScope(bool enabled)
+        : previous_(active_) { active_ = enabled; }
+    ~RamEvictionPublicationScope() { active_ = previous_; }
+    RamEvictionPublicationScope(const RamEvictionPublicationScope&) = delete;
+    RamEvictionPublicationScope& operator=(const RamEvictionPublicationScope&) = delete;
+    static bool Active() { return active_; }
+
+   private:
+    bool previous_;
+    static inline thread_local bool active_ = false;
+};
+
 // Orders allocation, mutation capture, replication commit and RPC visibility.
 // It intentionally serializes the first implementation. Batch RPCs amortize
 // commits; performance must be measured before choosing a less restrictive
