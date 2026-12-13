@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include "memory_parallel_finish.h"
+#include "memory_fresh_scope.h"
 #include <cstddef>
 #include <memory>
 #include <functional>
@@ -58,6 +59,23 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
                 if constexpr (Kind != PublishKind::Barrier) {
                     PublishScope scope(Kind);
                     Result reply = [&] {
+                        if constexpr (Kind == PublishKind::ReadLease && sizeof...(Params) == 2) {
+                            const auto args = std::tie(params...);
+                            if constexpr (requires { std::get<0>(args).front().c_str(); }) {
+                                const auto& keys = std::get<0>(args);
+                                const auto& tenant = std::get<1>(args);
+                                if (memory_ha::finish_commit && !keys.empty() &&
+                                    keys.size() <= 128 && tenant == "default" &&
+                                    !memory_ha::discard_ram_on_failover &&
+                                    service_.MemoryHaService().CanParallelizeMemoryReads()) {
+                                    // Hold the same sorted key stripes as concurrent
+                                    // starts/completions until lease images are enqueued.
+                                    // before_reply still fences and confirms the ticket.
+                                    memory_ha::FinishBatch batch(keys, tenant);
+                                    return (service_.*Method)(params...);
+                                }
+                            }
+                        }
                         if constexpr (Kind==PublishKind::Reservation && sizeof...(Params)==6) {
                             auto args=std::tie(params...);
                             if constexpr (requires { std::get<1>(args).front().c_str(); }) {

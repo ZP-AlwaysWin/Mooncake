@@ -335,11 +335,45 @@ int main(int argc, char** argv) {
     auto election = ha::CreateLeaderCoordinator(spec);
     REQUIRE(election);
     EtcdCommitAuthority authority(spec);
-    auto initial = authority.InitializeEmptyGeneration(ns);
+    const char* raw_mode = std::getenv("MC_MEMORY_HA_ADDRESS_MODE");
+    const std::string address_mode = raw_mode ? raw_mode : "wait";
+    if (address_mode != "wait" && address_mode != "range") {
+        std::cerr << "Unsupported MC_MEMORY_HA_ADDRESS_MODE" << std::endl;
+        return 2;
+    }
+    const std::string fold_setting = std::getenv("MC_MEMORY_HA_FOLD") ?
+        std::getenv("MC_MEMORY_HA_FOLD") : "0";
+    REQUIRE(fold_setting=="0" || fold_setting=="1" || fold_setting=="2");
+    const bool fold = fold_setting!="0";
+    REQUIRE(!fold || address_mode=="range");
+    const char* retention = std::getenv("MC_MEMORY_HA_DISCARD_RAM");
+    if (retention && std::string_view(retention) != "0" &&
+        std::string_view(retention) != "1") {
+        std::cerr << "Invalid MC_MEMORY_HA_DISCARD_RAM" << std::endl;
+        return 2;
+    }
+    discard_ram_on_failover = retention && std::string_view(retention) == "1";
+    if (discard_ram_on_failover && (!fold || address_mode != "range" ||
+        !std::getenv("MC_MEMORY_HA_EVENTUAL") ||
+        std::string_view(std::getenv("MC_MEMORY_HA_EVENTUAL")) != "1")) {
+        std::cerr << "Discard-RAM requires folded eventual range allocation" << std::endl;
+        return 2;
+    }
+    // Legacy masters require generation == cluster namespace. The '/' cannot
+    // occur in a valid namespace, so old binaries also reject guarded groups.
+    const std::string generation = "ha-v2/" + address_mode + "/" +
+        (fold ? "fold/" : "full/") +
+        (discard_ram_on_failover ? "discard/" : "retain/") + ns;
+    auto initial = authority.InitializeEmptyGeneration(generation);
     REQUIRE(initial == CommitResult::Ok || initial == CommitResult::Duplicate ||
             initial == CommitResult::NotReady);
     auto cursor = authority.ReadCommitted();
-    REQUIRE(cursor && cursor->generation == ns);
+    if (!cursor || cursor->generation != generation) {
+        std::cerr << "HA generation missing or incompatible with configured "
+                     "address/retention policy; refusing to join cluster "
+                  << ns << std::endl;
+        return 2;
+    }
     WrappedMasterServiceConfig config;
     config.enable_oplog = false;
     config.enable_metric_reporting = false;
@@ -358,15 +392,6 @@ int main(int argc, char** argv) {
     std::atomic<bool> is_leader{false};
     std::atomic<bool> service_ready{false};
     std::atomic<uint64_t> term{0};
-    const char* raw_mode = std::getenv("MC_MEMORY_HA_ADDRESS_MODE");
-    const std::string address_mode = raw_mode ? raw_mode : "wait";
-    REQUIRE(address_mode == "wait" || address_mode == "range" ||
-            (address_mode == "unsafe" && ns.ends_with("-unsafe9")));
-    const std::string fold_setting = std::getenv("MC_MEMORY_HA_FOLD") ?
-        std::getenv("MC_MEMORY_HA_FOLD") : "0";
-    REQUIRE(fold_setting=="0" || fold_setting=="1" || fold_setting=="2");
-    const bool fold = fold_setting!="0", combine = fold_setting=="2";
-    REQUIRE(!fold || address_mode=="range");
     std::atomic<uint64_t> generation_limit{0};
     auto get_ids = [&](uint64_t need) {
         return authority.Grant("writer-generation",UINT64_MAX-1,need,term.load());
@@ -1080,6 +1105,22 @@ int main(int argc, char** argv) {
                                                 "alive\n");
             });
         metrics->set_http_handler<coro_http::GET>(
+            "/leader-readyz", [&](coro_http::coro_http_request&,
+                                  coro_http::coro_http_response& response) {
+                const auto epoch = term.load();
+                auto serving = [&] {
+                    return epoch != 0 && term.load() == epoch && is_leader.load() &&
+                           service_ready.load() && !epoch_revoked.load() &&
+                           !shutdown_requested.load() && !writer.WaitingForQuorum();
+                };
+                const bool ready = serving() &&
+                    authority.CheckLeader(epoch) == FenceResult::Valid && serving();
+                response.set_status_and_content(
+                    ready ? coro_http::status_type::ok
+                          : coro_http::status_type::service_unavailable,
+                    ready ? "serving leader\n" : "not serving leader\n");
+            });
+        metrics->set_http_handler<coro_http::GET>(
             "/readyz", [&](coro_http::coro_http_request&,
                            coro_http::coro_http_response& response) {
                 const bool ready = replica.Eligible() && !writer.WaitingForQuorum();
@@ -1232,7 +1273,7 @@ int main(int argc, char** argv) {
                             : connection
                                   ->Call<&ReplicationEndpoint::BeginBaseline>();
                     if (!header || !header->ok) continue;
-                    REQUIRE(header->cursor.generation == ns);
+                    REQUIRE(header->cursor.generation == generation);
                     installing = true;
                     baseline_connection = connection.get();
                     baseline_session = header->session;
@@ -1571,9 +1612,6 @@ int main(int argc, char** argv) {
             c.next_replica_id = first;
             REQUIRE(native.ApplyMemoryCatalog(c));
         }
-        discard_ram_on_failover = std::getenv("MC_MEMORY_HA_DISCARD_RAM") &&
-            std::string_view(std::getenv("MC_MEMORY_HA_DISCARD_RAM")) == "1";
-        REQUIRE(!discard_ram_on_failover || (eventual && fold && address_mode == "range"));
         fresh_capture_enabled=fold;
         native.ConfigureMemoryReplication(gate);
         REQUIRE(native.ActivateMemoryReplica(term.load()));

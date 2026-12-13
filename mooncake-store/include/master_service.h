@@ -155,6 +155,13 @@ class MasterService {
     bool MemoryReplicationConfigured() const {
         return memory_replication_enabled_;
     }
+    // A batch may share admission only if reads cannot enqueue follow-up
+    // work on other keys or touch a DFS allocator outside the key stripes.
+    bool CanParallelizeMemoryReads() const {
+        return memory_replication_enabled_ && !IsTenantQuotaEnabled() &&
+               !promotion_on_hit_ && !dynamic_replication_.Enabled() &&
+               !dfs_allocator_;
+    }
     bool BeginMemoryReplica();
     tl::expected<void, ErrorCode> InstallMemoryMirrorSegment(
         const Segment& segment, const UUID& owner);
