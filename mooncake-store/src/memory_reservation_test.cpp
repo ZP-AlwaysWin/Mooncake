@@ -62,7 +62,29 @@ void TestRetireUnlistedBuffer() {
     memory_ha::RetainedEviction::confirm = {};
     VERIFY(alloc->Healthy());
 }
+// A coalesced address grant is retired as a unit. Settling an adjacent
+// slot or a previous generation cannot release the writer in the last slot.
+void TestMultiSlotHandback() {
+    constexpr uintptr_t base = 0x81000000;
+    constexpr size_t grain = 4096;
+    auto allocator = std::make_shared<memory_ha::MemoryRangeAllocator>(
+        "four-slots", base, 64 * grain, "local:1", "rdma");
+    auto first = allocator->AllocateInWindow(0, grain, grain);
+    auto last = allocator->AllocateInWindow(3 * grain, 4 * grain, grain);
+    VERIFY(first && last);
+    VERIFY(allocator->Protect(base, 101, true));
+    VERIFY(allocator->Protect(base + 3 * grain, 102, true));
+    VERIFY(allocator->HasUnsettledHaSlot(0, 3));
+    VERIFY(!allocator->HasUnsettledHaSlot(4, 7));
+    VERIFY(allocator->Protect(base, 101, false));
+    VERIFY(!allocator->Protect(base + 3 * grain, 101, false));
+    VERIFY(allocator->HasUnsettledHaSlot(0, 3));
+    VERIFY(allocator->Protect(base + 3 * grain, 102, false));
+    VERIFY(!allocator->HasUnsettledHaSlot(0, 3));
+    VERIFY(allocator->Healthy());
+}
 int main() {
+    TestMultiSlotHandback();
     {
         using namespace memory_ha;
         // The witness must fail closed when reclamation frees an incidental

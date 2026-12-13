@@ -4,6 +4,10 @@
 #include "volatile_etcd_authority.h"
 #include <atomic>
 #include <chrono>
+#include <charconv>
+#include <cstdlib>
+#include <stdexcept>
+#include <string_view>
 #include <mutex>
 
 namespace mooncake::memory_ha {
@@ -40,11 +44,24 @@ class ReusableWindows {
     std::mutex regions_mu_;
     std::map<MemoryRangeAllocator*, std::shared_ptr<Region>> regions_;
     std::atomic<bool> work_{false};
+    const size_t grant_slots_;
+    static size_t ReadGrantSlots() {
+        const char* input = std::getenv("MC_MEMORY_HA_WINDOW_GRANT_SLOTS");
+        if (!input) return 1;
+        const std::string_view value(input);
+        size_t result = 0;
+        const auto [end, error] = std::from_chars(
+            value.data(), value.data() + value.size(), result);
+        if (error != std::errc{} || end != value.data() + value.size() ||
+            result < 1 || result > 4)
+            throw std::invalid_argument("MC_MEMORY_HA_WINDOW_GRANT_SLOTS must be 1..4");
+        return result;
+    }
 
    public:
     std::atomic<uint64_t> grants{}, seals{}, blocked{}, allocations{};
     explicit ReusableWindows(EtcdCommitAuthority& authority)
-        : authority_(authority) {}
+        : authority_(authority), grant_slots_(ReadGrantSlots()) {}
     std::unique_ptr<AllocatedBuffer> Allocate(MemoryRangeAllocator& a,
                                               size_t size, uint64_t term) {
         if (!size || !term || size > a.capacity()) return {};
@@ -120,12 +137,24 @@ class ReusableWindows {
                     if (size <= grain) break;
                     continue;
                 }
+                // Only extend a small grant across consecutive, available slots.
+                // The same ownership CAS fences the complete interval. Retire
+                // tests the entire interval for outstanding RDMA writers.
+                // Never speculate across a nonzero owner or the segment end.
+                if (size <= grain) {
+                    while (l - f + 1 < grant_slots_ && l + 1 < slots &&
+                           !unavailable(l + 1)) {
+                        ++l;
+                    }
+                }
+                const size_t granted_end =
+                    l + 1 == slots ? a.capacity() : (l + 1) * grain;
                 if (!authority_.ChangeOwners(r.id, r.owners, f, l, 0, term,
                                              term)) {
                     r.loaded = false;
                     return {};
                 }
-                auto w = std::make_shared<Window>(f, l, begin, end);
+                auto w = std::make_shared<Window>(f, l, begin, granted_end);
                 r.windows.push_back(w);
                 hint.window = w;
                 r.cursor = (l + 1) % slots;

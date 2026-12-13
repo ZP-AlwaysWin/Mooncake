@@ -878,8 +878,8 @@ int main(int argc, char** argv) {
         const auto [end, error] = std::from_chars(
             value.data(), value.data() + value.size(), pending_images);
         if (error != std::errc{} || end != value.data() + value.size() ||
-            pending_images < 8192 || pending_images > 32768) {
-            std::cerr << "MC_MEMORY_HA_MAX_PENDING_IMAGES must be 8192..32768"
+            pending_images < 8192 || pending_images > 65536) {
+            std::cerr << "MC_MEMORY_HA_MAX_PENDING_IMAGES must be 8192..65536"
                       << std::endl;
             return 2;
         }
@@ -1074,15 +1074,28 @@ int main(int argc, char** argv) {
         proof_refreshed.notify_all();
         return valid;
     };
+    // A cold group has no business replies to authorize. Keep the quorum
+    // proof warm only after real demand. An idle-to-active transition still
+    // performs the original linearizable refresh before issuing a reply.
+    std::atomic<uint64_t> last_reply_activity_ns{};
     std::jthread proof_refresher([&](std::stop_token stop) {
         while (!stop.stop_requested()) {
-            if (short_proofs && service_ready.load() && !epoch_revoked.load())
+            const uint64_t last = last_reply_activity_ns.load(std::memory_order_relaxed);
+            const uint64_t now = boot_ns();
+            if (last && now >= last && now - last <= 100000000ULL &&
+                short_proofs && service_ready.load() && !epoch_revoked.load())
                 refresh_proof(term.load(), true);
             std::this_thread::sleep_for(std::chrono::milliseconds(12));
         }
     });
     auto may_reply = [&](uint64_t epoch) {
         if (!short_proofs) return authority.CheckLeader(epoch) == FenceResult::Valid;
+        thread_local uint64_t activity_update = 0;
+        const uint64_t access = boot_ns();
+        if (access - activity_update >= 5000000ULL) {
+            last_reply_activity_ns.store(access, std::memory_order_relaxed);
+            activity_update = access;
+        }
         thread_local Proof cached;
         auto valid = [&](const Proof& p) {
             return epoch && p.epoch == epoch && boot_ns() < p.expires &&
