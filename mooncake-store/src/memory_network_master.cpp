@@ -21,6 +21,7 @@
 #include <async_simple/coro/SyncAwait.h>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <iostream>
 #include <thread>
@@ -359,11 +360,21 @@ int main(int argc, char** argv) {
         std::cerr << "Discard-RAM requires folded eventual range allocation" << std::endl;
         return 2;
     }
+    // A serving member with a cached lease proof requires a handover delay
+    // on every eligible successor. Pin the protocol cluster-wide.
+    const char* proof_mode = std::getenv("MC_MEMORY_HA_SHORT_PROOF_V1");
+    if (proof_mode && std::string_view(proof_mode) != "0" &&
+        std::string_view(proof_mode) != "1") {
+        std::cerr << "Invalid MC_MEMORY_HA_SHORT_PROOF_V1" << std::endl;
+        return 2;
+    }
+    const bool short_proofs = proof_mode && std::string_view(proof_mode) == "1";
     // Legacy masters require generation == cluster namespace. The '/' cannot
     // occur in a valid namespace, so old binaries also reject guarded groups.
-    const std::string generation = "ha-v2/" + address_mode + "/" +
+    const std::string generation = "ha-v3/" + address_mode + "/" +
         (fold ? "fold/" : "full/") +
-        (discard_ram_on_failover ? "discard/" : "retain/") + ns;
+        (discard_ram_on_failover ? "discard/" : "retain/") +
+        (short_proofs ? "bounded-proof/" : "exact-proof/") + ns;
     auto initial = authority.InitializeEmptyGeneration(generation);
     REQUIRE(initial == CommitResult::Ok || initial == CommitResult::Duplicate ||
             initial == CommitResult::NotReady);
@@ -933,8 +944,6 @@ int main(int argc, char** argv) {
     // business-RPC proofs last 20 ms from the START of a linearizable Get.
     // Acquirers wait 200 ms before enabling native allocation/business RPC.
     // Keep the linearizable CAS for replication and durable range grants.
-    const bool short_proofs = std::getenv("MC_MEMORY_HA_SHORT_PROOF_V1") &&
-        std::string_view(std::getenv("MC_MEMORY_HA_SHORT_PROOF_V1")) == "1";
     auto boot_ns=[]() -> uint64_t {
         timespec ts{};
         if (::clock_gettime(CLOCK_BOOTTIME,&ts)!=0) std::_Exit(70);
@@ -944,25 +953,49 @@ int main(int argc, char** argv) {
     struct Proof { uint64_t epoch = 0, expires = 0; };
     std::mutex proof_mutex;
     Proof shared_proof;
+    bool refresh_in_flight = false;
+    std::condition_variable proof_refreshed;
+    std::atomic<uint64_t> proof_reads{}, joined_refreshes{};
     // one term per serving process: even after a failed etcd read no proof
     // outlives its BOOTTIME deadline. Never spend time holding proof_mutex on IO.
     constexpr uint64_t proof_ttl_ns = 20000000;
     std::atomic<bool> epoch_revoked{};
-    auto refresh_proof = [&](uint64_t epoch) {
+    auto refresh_proof = [&](uint64_t epoch, bool proactive) {
+        {
+            std::unique_lock lock(proof_mutex);
+            if (!epoch || epoch_revoked.load() || epoch != term.load()) return false;
+            if (refresh_in_flight) {
+                if (proactive) return false;
+                ++joined_refreshes;
+                proof_refreshed.wait_for(lock, std::chrono::milliseconds(20), [&] {
+                    return !refresh_in_flight || epoch_revoked.load();
+                });
+                return shared_proof.epoch == epoch && boot_ns() < shared_proof.expires &&
+                       !epoch_revoked.load();
+            }
+            if (!proactive && shared_proof.epoch == epoch && boot_ns() < shared_proof.expires)
+                return true;
+            refresh_in_flight = true;
+        }
+        ++proof_reads;
         const uint64_t start = boot_ns();
         auto fence = authority.CheckLeader(epoch);
         if (fence == FenceResult::Stale) epoch_revoked.store(true);
-        if (fence != FenceResult::Valid || boot_ns() >= start + proof_ttl_ns ||
-            epoch != term.load() || epoch_revoked.load()) return false;
-        std::lock_guard lock(proof_mutex);
-        if (shared_proof.epoch != epoch || shared_proof.expires < start + proof_ttl_ns)
-            shared_proof = {epoch, start + proof_ttl_ns};
-        return true;
+        bool valid;
+        {
+            std::lock_guard lock(proof_mutex);
+            valid = fence == FenceResult::Valid && boot_ns() < start + proof_ttl_ns &&
+                    epoch == term.load() && !epoch_revoked.load();
+            if (valid) shared_proof = {epoch, start + proof_ttl_ns};
+            refresh_in_flight = false;
+        }
+        proof_refreshed.notify_all();
+        return valid;
     };
     std::jthread proof_refresher([&](std::stop_token stop) {
         while (!stop.stop_requested()) {
             if (short_proofs && service_ready.load() && !epoch_revoked.load())
-                refresh_proof(term.load());
+                refresh_proof(term.load(), true);
             std::this_thread::sleep_for(std::chrono::milliseconds(12));
         }
     });
@@ -982,7 +1015,7 @@ int main(int argc, char** argv) {
             if (valid(cached)) { ++reused_proofs; return true; }
             if (epoch_revoked.load() || epoch != term.load()) break;
             ++slow_proofs;
-            refresh_proof(epoch);
+            refresh_proof(epoch, false);
         }
         std::lock_guard lock(proof_mutex);
         cached = shared_proof;
@@ -1222,7 +1255,9 @@ int main(int argc, char** argv) {
                     <<"\nmemory_ha_nochange_deferred_seconds_total "<<deferred_ns.load()/1e9
                     <<"\nmemory_ha_internal_locked_seconds_total "<<serial_ns.load()/1e9<<"\n";
                 text<<"\nmemory_ha_slow_uncached_reply_proofs_total "<<slow_uncached.load()<<"\nmemory_ha_cached_reply_proofs_total "<<reused_proofs.load()
-                    <<"\nmemory_ha_linearizable_reply_proofs_total "<<slow_proofs.load()<<"\n";
+                    <<"\nmemory_ha_linearizable_reply_proofs_total "<<slow_proofs.load()<<"\n"
+                    <<"memory_ha_authority_refresh_reads_total "<<proof_reads.load()<<"\n"
+                    <<"memory_ha_authority_refresh_joins_total "<<joined_refreshes.load()<<"\n";
                 text<<"\nmemory_ha_borrowed_local_frames_total "<<borrowed_frames.load()<<"\n";
                 text<<"\nmemory_ha_leader_projected_frames_total "<<projected_frames.load()<<"\nmemory_ha_leader_projection_bytes "<<projection.Outstanding()<<"\n";
                 materializer.Metrics(text);
