@@ -120,12 +120,46 @@ class MemoryRangeAllocator final
             faulted_ = true;
         }  // destructor path must not throw
     }
+    size_t HaSlotSize() const {
+        const size_t raw = 1 + (capacity_ - 1) / 64;
+        return (1 + (raw - 1) / 4096) * 4096;
+    }
+    bool HasSpaceInWindow(size_t first, size_t end, size_t size) const {
+        std::lock_guard lock(mu_);
+        if (faulted_ || !size || first >= end || end > capacity_) return false;
+        const auto lo = base_ + first, hi = base_ + end;
+        auto it = free_.upper_bound(lo);
+        if (it != free_.begin()) --it;
+        for (; it != free_.end() && it->first < hi; ++it) {
+            const auto a = std::max(it->first, lo),
+                       b = std::min(it->first + it->second.size, hi);
+            if (b > a && b - a >= size) return true;
+        }
+        return false;
+    }
+    bool HasUnsettledHaSlot(size_t first, size_t last) const {
+        std::lock_guard lock(mu_);
+        if (faulted_ || first > last || last >= uncertain_.size()) return true;
+        for (size_t i = first; i <= last; ++i)
+            if (uncertain_[i]) return true;
+        return false;
+    }
     bool Protect(uintptr_t address, uint64_t replica_id, bool pending) {
         std::lock_guard lock(mu_);
         Allocation* record = FindAllocation(address);
         if (!record || !replica_id) return false;
         if (record->pending_generation && record->pending_generation != replica_id)
             return false;
+        auto& count = uncertain_[(address - base_) / HaSlotSize()];
+        // A quarantined allocation retains its count across deallocate/Adopt.
+        if (!record->pending_generation && pending) ++count;
+        if (record->pending_generation && !pending) {
+            if (!count) {
+                faulted_ = true;
+                return false;
+            }
+            --count;
+        }
         record->pending_generation = pending ? replica_id : 0;
         return true;
     }
@@ -235,6 +269,7 @@ class MemoryRangeAllocator final
         else (*pages_[offset / kPageSpan])[offset % kPageSpan / kAlignment] = {};
     }
     std::map<uintptr_t, std::pair<uint64_t, size_t>> quarantine_;
+    std::array<size_t, 64> uncertain_{};
     bool faulted_{false};
 };
 }  // namespace mooncake::memory_ha

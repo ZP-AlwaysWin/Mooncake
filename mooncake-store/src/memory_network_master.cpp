@@ -9,6 +9,7 @@
 #include "rpc_worker_pool.h"
 #include "thread_pool.h"
 #include "volatile_etcd_authority.h"
+#include "memory_reusable_windows.h"
 #include "ha_ssd_generation.h"
 #include "epoch_address_hook.h"
 #include "memory_range_allocator.h"
@@ -221,8 +222,8 @@ struct MemoryHeartbeat {
     }
 };
 static void RegisterCacheRpc(coro_rpc::coro_rpc_server& server,
-                             WrappedMasterService& service,
-                             RpcWorkerPool& pool) {
+                             WrappedMasterService& service, RpcWorkerPool& pool,
+                             RpcWorkerPool& reports) {
     // Do not expose legacy allocation RPCs: they cannot be paired with a
     // generation-fenced completion and would strand reserved RAM.
     Pooled<&WrappedMasterService::ServiceReady,
@@ -262,7 +263,9 @@ static void RegisterCacheRpc(coro_rpc::coro_rpc_server& server,
     pool.Register<&WrappedMasterService::BatchPutStartFenced, true, rpc_worker_pool_detail::PublishKind::Reservation>(server, service);
     pool.Register<&WrappedMasterService::PutEndFenced, true, rpc_worker_pool_detail::PublishKind::Completion>(server, service);
     pool.Register<&WrappedMasterService::BatchPutEndFenced, true, rpc_worker_pool_detail::PublishKind::Completion>(server, service);
-    pool.Register<&WrappedMasterService::NotifyOffloadSuccess, true, rpc_worker_pool_detail::PublishKind::DiskReport>(server, service);
+    reports.Register<&WrappedMasterService::NotifyOffloadSuccess, true,
+                     rpc_worker_pool_detail::PublishKind::DiskReport>(server,
+                                                                      service);
     // This RPC fences and commits each bounded chunk in MasterService. An
     // outer handler scope would recreate the full watermark-eviction lock.
     pool.Register<&WrappedMasterService::BatchEvictDiskReplica, false>(
@@ -371,8 +374,26 @@ int main(int argc, char** argv) {
     const bool short_proofs = proof_mode && std::string_view(proof_mode) == "1";
     // Legacy masters require generation == cluster namespace. The '/' cannot
     // occur in a valid namespace, so old binaries also reject guarded groups.
-    const std::string generation = "ha-v3/" + address_mode + "/" +
-        (fold ? "fold/" : "full/") +
+    const char* credit = std::getenv("MC_MEMORY_HA_SHADOW_READ_CREDIT");
+    if (credit && std::string_view(credit) != "0" &&
+        std::string_view(credit) != "1")
+        return 2;
+    shadow_read_credit = credit && std::string_view(credit) == "1";
+    if (shadow_read_credit && (!short_proofs || discard_ram_on_failover ||
+                               !fold || address_mode != "range"))
+        return 2;
+    const char* recycling = std::getenv("MC_MEMORY_HA_RETURN_WINDOWS");
+    if (recycling && std::string_view(recycling) != "0" &&
+        std::string_view(recycling) != "1")
+        return 2;
+    const bool reusable = recycling && std::string_view(recycling) == "1";
+    if (reusable && (!shadow_read_credit || !fold || address_mode != "range"))
+        return 2;
+    const std::string generation =
+        (reusable             ? "ha-sealed-v1/"
+         : shadow_read_credit ? "ha-credit-v1/"
+                              : "ha-v3/") +
+        address_mode + "/" + (fold ? "fold/" : "full/") +
         (discard_ram_on_failover ? "discard/" : "retain/") +
         (short_proofs ? "bounded-proof/" : "exact-proof/") + ns;
     auto initial = authority.InitializeEmptyGeneration(generation);
@@ -466,6 +487,15 @@ int main(int argc, char** argv) {
             auto buf = a->AllocateInWindow(w->first,w->second,size);
             if (buf) ++range_allocs;
             return buf;
+        };
+    }
+    ReusableWindows reusable_windows(authority);
+    if (reusable) {
+        allocate_epoch = [&](BufferAllocatorBase& base,
+                             size_t size) -> std::unique_ptr<AllocatedBuffer> {
+            auto* a = dynamic_cast<MemoryRangeAllocator*>(&base);
+            if (!a || !is_leader.load()) return {};
+            return reusable_windows.Allocate(*a, size, term.load());
         };
     }
     CommittedImageIndex committed_index;
@@ -838,102 +868,138 @@ int main(int argc, char** argv) {
     const bool pack_commits = eventual && gossip && packing_option &&
                               std::string_view(packing_option) == "1";
     std::atomic<uint64_t> packed_frames{}, packed_transactions{};
-    EventualPublisher<TransactionImage> publisher(8192, [&](auto& group) {
-        if (fold || (address_mode == "wait" && pack_commits)) {
-            // Every nontrivial mutation that survives fresh-create capture
-            // stays in original transaction order. The consensus cursor moves
-            // once for the complete wire frame, including disk-report barriers.
-            std::vector<TransactionImage> packed;
-            size_t weight=0, estimated=64;
-            auto send = [&](bool last) {
-                if (packed.empty()) return;
-                std::string wire(pack_tag);
-                wire+=struct_pack::serialize<std::string>(packed);
-                if (wire.size()>3*1024*1024) {
-                    for (const auto& tx:packed) publish_or_stop(tx);
-                } else {
-                    wire_before+=wire.size();
-                    if (wire.size()>=8192) {
-                        std::string compressed(compressed_tag);
-                        compressed.resize(compressed_tag.size()+ZSTD_compressBound(wire.size()));
-                        auto n=ZSTD_compress(compressed.data()+compressed_tag.size(),
-                            compressed.size()-compressed_tag.size(),wire.data(),wire.size(),-3);
-                        if(!ZSTD_isError(n) && n+compressed_tag.size()<wire.size()*7/8) {
-                            compressed.resize(compressed_tag.size()+n);wire.swap(compressed);
+    EventualPublisher<TransactionImage> publisher(
+        8192,
+        [&](auto& group) {
+            if (fold || (address_mode == "wait" && pack_commits)) {
+                // Every nontrivial mutation that survives fresh-create capture
+                // stays in original transaction order. The consensus cursor
+                // moves once for the complete wire frame, including disk-report
+                // barriers.
+                std::vector<TransactionImage> packed;
+                size_t weight = 0, estimated = 64;
+                auto send = [&](bool last) {
+                    if (packed.empty()) return;
+                    std::string wire(pack_tag);
+                    wire += struct_pack::serialize<std::string>(packed);
+                    if (wire.size() > 3 * 1024 * 1024) {
+                        for (const auto& tx : packed) publish_or_stop(tx);
+                    } else {
+                        wire_before += wire.size();
+                        if (wire.size() >= 8192) {
+                            std::string compressed(compressed_tag);
+                            compressed.resize(compressed_tag.size() +
+                                              ZSTD_compressBound(wire.size()));
+                            auto n = ZSTD_compress(
+                                compressed.data() + compressed_tag.size(),
+                                compressed.size() - compressed_tag.size(),
+                                wire.data(), wire.size(), -3);
+                            if (!ZSTD_isError(n) && n + compressed_tag.size() <
+                                                        wire.size() * 7 / 8) {
+                                compressed.resize(compressed_tag.size() + n);
+                                wire.swap(compressed);
+                            }
                         }
+                        wire_after += wire.size();
+                        auto end_catalog = struct_pack::serialize<std::string>(
+                            packed.back().catalog);
+                        const std::function<void()> receipt =
+                            last ? std::function<void()>(
+                                       [&] { publisher.ConfirmGroup(); })
+                                 : std::function<void()>{};
+                        if (!commit_payload(std::move(wire), weight, weight,
+                                            &packed, receipt))
+                            std::_Exit(70);
+                        last_catalog = std::move(end_catalog);
+                        ++packed_frames;
+                        packed_transactions += packed.size();
                     }
-                    wire_after+=wire.size();
-                    auto end_catalog=struct_pack::serialize<std::string>(packed.back().catalog);
-                    const std::function<void()> receipt = last ? std::function<void()>([&]{publisher.ConfirmGroup();}) : std::function<void()>{};
-                    if (!commit_payload(std::move(wire),weight,weight,&packed,receipt)) std::_Exit(70);
-                    last_catalog=std::move(end_catalog);
-                    ++packed_frames; packed_transactions+=packed.size();
+                    packed.clear();
+                    weight = 0;
+                    estimated = 64;
+                };
+                for (auto& tx : group) {
+                    const size_t cost =
+                        struct_pack::get_needed_size(tx).size() + 16;
+                    if (estimated + cost > 3 * 1024 * 1024) send(false);
+                    estimated += cost;
+                    weight += tx.objects.size();
+                    packed.push_back(std::move(tx));
                 }
-                packed.clear(); weight=0; estimated=64;
-            };
-            for (auto& tx:group) {
-                const size_t cost=struct_pack::get_needed_size(tx).size()+16;
-                if (estimated+cost>3*1024*1024) send(false);
-                estimated+=cost;
-                weight+=tx.objects.size();
-                packed.push_back(std::move(tx));
-            }
-            send(true); return true;
-        }
-        if (pack_commits && group.size() > 1) {
-            std::string payload(pack_tag);
-            payload += struct_pack::serialize<std::string>(group);
-            if (payload.size() <= 1024 * 1024) {
-                size_t images = 0;
-                for (const auto& tx : group) images += tx.objects.size();
-                if (!commit_payload(std::move(payload), images, images)) std::_Exit(70);
-                last_catalog = struct_pack::serialize<std::string>(group.back().catalog);
-                ++packed_frames;
-                packed_transactions += group.size();
+                send(true);
                 return true;
             }
-            // Preserve the per-frame wire limit even for large metadata.
-            for (const auto& tx : group) publish_or_stop(tx);
-            return true;
-        }
-        // Combining frames permits parallel replay of distinct keys. Only new
-        // pending allocations may be combined: a replacement can release a
-        // range subsequently used by another key, so preserve its frame order.
-        bool independent = group.size() > 1;
-        if (independent) {
-            std::set<IndexDigest> keys;
-            for (const auto& tx : group) {
-                for (const auto& image : tx.objects) {
-                    const auto key = CommittedImageIndex::ObjectKey(image);
-                    if (image.removed || !image.processing ||
-                        !CommittedImageIndex::HasPendingRam(image) ||
-                        committed_index.objects.Find(key) ||
-                        !keys.insert(key).second) {
-                        independent = false;
-                        break;
-                    }
+            if (pack_commits && group.size() > 1) {
+                std::string payload(pack_tag);
+                payload += struct_pack::serialize<std::string>(group);
+                if (payload.size() <= 1024 * 1024) {
+                    size_t images = 0;
+                    for (const auto& tx : group) images += tx.objects.size();
+                    if (!commit_payload(std::move(payload), images, images))
+                        std::_Exit(70);
+                    last_catalog = struct_pack::serialize<std::string>(
+                        group.back().catalog);
+                    ++packed_frames;
+                    packed_transactions += group.size();
+                    return true;
                 }
-                if (!independent) break;
+                // Preserve the per-frame wire limit even for large metadata.
+                for (const auto& tx : group) publish_or_stop(tx);
+                return true;
             }
-        }
-        if (!independent) {
-            for (const auto& tx : group) publish_or_stop(tx);
+            // Combining frames permits parallel replay of distinct keys. Only
+            // new pending allocations may be combined: a replacement can
+            // release a range subsequently used by another key, so preserve its
+            // frame order.
+            bool independent = group.size() > 1;
+            if (independent) {
+                std::set<IndexDigest> keys;
+                for (const auto& tx : group) {
+                    for (const auto& image : tx.objects) {
+                        const auto key = CommittedImageIndex::ObjectKey(image);
+                        if (image.removed || !image.processing ||
+                            !CommittedImageIndex::HasPendingRam(image) ||
+                            committed_index.objects.Find(key) ||
+                            !keys.insert(key).second) {
+                            independent = false;
+                            break;
+                        }
+                    }
+                    if (!independent) break;
+                }
+            }
+            if (!independent) {
+                for (const auto& tx : group) publish_or_stop(tx);
+                return true;
+            }
+            grouped_tickets += group.size();
+            auto& first = group.front();
+            // The foreground splits groups at every catalog topology change.
+            // Only contiguous reservation-only or completion-only groups merge.
+            for (size_t i = 1; i < group.size(); ++i) {
+                first.catalog = std::move(group[i].catalog);
+                first.objects.insert(
+                    first.objects.end(),
+                    std::make_move_iterator(group[i].objects.begin()),
+                    std::make_move_iterator(group[i].objects.end()));
+            }
+            publish_or_stop(first);
             return true;
-        }
-        grouped_tickets += group.size();
-        auto& first = group.front();
-        // The foreground splits groups at every catalog topology change.
-        // Only contiguous reservation-only or completion-only groups merge.
-        for (size_t i = 1; i < group.size(); ++i) {
-            first.catalog = std::move(group[i].catalog);
-            first.objects.insert(first.objects.end(),
-                std::make_move_iterator(group[i].objects.begin()),
-                std::make_move_iterator(group[i].objects.end()));
-        }
-        publish_or_stop(first);
-        return true;
-    });
+        },
+        shadow_read_credit);
     uint64_t submitted = 0;
+    std::jthread window_retirement([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (reusable && service_ready.load() && is_leader.load())
+                reusable_windows.Retire(
+                    term.load(), finish_admission,
+                    [&](bool wait, uint64_t ticket) -> uint64_t {
+                        return wait ? uint64_t(publisher.Wait(ticket))
+                                    : submitted;
+                    });
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    });
     std::string prior_catalog, prior_topology;
     std::optional<CatalogImage> admitted_catalog;
     std::atomic<uint64_t> deferrals{},deferred_ns{},serial_ns{};
@@ -1065,6 +1131,11 @@ int main(int argc, char** argv) {
                     std::max<size_t>(1, image_count), group);
                 if (!ticket) return false;
                 submitted = ticket;
+                if (capturing_read_publication) {
+                    capturing_read_publication->ticket.store(
+                        ticket, std::memory_order_release);
+                    capturing_read_publication.reset();
+                }
                 prior_catalog = bytes;
                 prior_topology = topology;
             }
@@ -1087,7 +1158,7 @@ int main(int argc, char** argv) {
                         std::cerr << "REQUEST_FENCED reason=publisher ticket=" << ticket << std::endl; std::_Exit(70);
                     }
                     if (!may_reply(reply_epoch)) {
-                        std::cerr << "REQUEST_FENCED reason=authority term=" << term.load() << std::endl; std::_Exit(70);
+                        throw rpc_worker_pool_detail::ReplyNotAuthorized{};
                     }
                 };
                 if (kind == Kind::Reservation) ++reservation_groups;
@@ -1099,6 +1170,16 @@ int main(int argc, char** argv) {
             serial_ns+=since(t);return ok;
         };
     std::mutex finish_publish_mutex;
+    finish_covered_read = [&] {
+        auto* scope = rpc_worker_pool_detail::PublishScope::current;
+        if (!scope || scope->kind != Kind::ReadLease || !eventual) return false;
+        const uint64_t epoch = term.load();
+        scope->before_reply = [&, epoch] {
+            if (!may_reply(epoch))
+                throw rpc_worker_pool_detail::ReplyNotAuthorized{};
+        };
+        return true;
+    };
     finish_leader=[&] {return is_leader.load();};
     finish_commit=[&](auto& images) {
         auto* scope = rpc_worker_pool_detail::PublishScope::current;
@@ -1114,12 +1195,23 @@ int main(int argc, char** argv) {
             const auto epoch = term.load();
             scope->before_reply = [&,epoch] {
                 ++skipped_waits;
-                if (!may_reply(epoch)) std::_Exit(70);
+                if (!may_reply(epoch))
+                    throw rpc_worker_pool_detail::ReplyNotAuthorized{};
             };
             ++reservation_groups;
             return true;
         }
         std::lock_guard lock(finish_publish_mutex);
+        if (shadow_read_credit && scope && scope->kind == Kind::ReadLease &&
+            batch && images.empty() && eventual) {
+            const uint64_t ticket = submitted, epoch = term.load();
+            scope->before_reply = [&, ticket, epoch] {
+                if (!publisher.WaitCommitted(ticket)) std::_Exit(70);
+                if (!may_reply(epoch))
+                    throw rpc_worker_pool_detail::ReplyNotAuthorized{};
+            };
+            return true;
+        }
         return submit_mutations(images);
     };
     gate=std::make_shared<MutationGate>(
@@ -1262,10 +1354,27 @@ int main(int argc, char** argv) {
                 text<<"\nmemory_ha_nochange_deferrals_total "<<deferrals.load()
                     <<"\nmemory_ha_nochange_deferred_seconds_total "<<deferred_ns.load()/1e9
                     <<"\nmemory_ha_internal_locked_seconds_total "<<serial_ns.load()/1e9<<"\n";
-                text<<"\nmemory_ha_slow_uncached_reply_proofs_total "<<slow_uncached.load()<<"\nmemory_ha_cached_reply_proofs_total "<<reused_proofs.load()
-                    <<"\nmemory_ha_linearizable_reply_proofs_total "<<slow_proofs.load()<<"\n"
-                    <<"memory_ha_authority_refresh_reads_total "<<proof_reads.load()<<"\n"
-                    <<"memory_ha_authority_refresh_joins_total "<<joined_refreshes.load()<<"\n";
+                text << "\nmemory_ha_slow_uncached_reply_proofs_total "
+                     << slow_uncached.load()
+                     << "\nmemory_ha_cached_reply_proofs_total "
+                     << reused_proofs.load()
+                     << "\nmemory_ha_covered_reads_total "
+                     << covered_reads.load()
+                     << "\nmemory_ha_direct_reads_total " << direct_reads.load()
+                     << "\nmemory_ha_reusable_grants_total "
+                     << reusable_windows.grants.load()
+                     << "\nmemory_ha_returned_windows_total "
+                     << reusable_windows.seals.load()
+                     << "\nmemory_ha_reusable_allocations_total "
+                     << reusable_windows.allocations.load()
+                     << "\nmemory_ha_no_window_total "
+                     << reusable_windows.blocked.load()
+                     << "\nmemory_ha_linearizable_reply_proofs_total "
+                     << slow_proofs.load() << "\n"
+                     << "memory_ha_authority_refresh_reads_total "
+                     << proof_reads.load() << "\n"
+                     << "memory_ha_authority_refresh_joins_total "
+                     << joined_refreshes.load() << "\n";
                 text<<"\nmemory_ha_borrowed_local_frames_total "<<borrowed_frames.load()<<"\n";
                 text<<"\nmemory_ha_leader_projected_frames_total "<<projected_frames.load()<<"\nmemory_ha_leader_projection_bytes "<<projection.Outstanding()<<"\n";
                 materializer.Metrics(text);
@@ -1664,7 +1773,8 @@ int main(int argc, char** argv) {
         coro_rpc::coro_rpc_server business_server(
             8, base_port + member, bind_address, std::chrono::seconds(0), true);
         RpcWorkerPool pool(16);
-        RegisterCacheRpc(business_server, service, pool);
+        RpcWorkerPool reports(3);
+        RegisterCacheRpc(business_server, service, pool, reports);
         RpcWorkerPool heartbeat_pool(2);
         MemoryHeartbeat heartbeat{native, authority, term.load(), service_ready};
         if (gossip) {

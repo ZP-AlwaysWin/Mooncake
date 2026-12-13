@@ -1,4 +1,5 @@
 #pragma once
+#include "memory_fresh_scope.h"
 #include "memory_mirror_image.h"
 #include "memory_mutation_gate.h"
 
@@ -162,6 +163,8 @@ class MasterService {
                !promotion_on_hit_ && !dynamic_replication_.Enabled() &&
                !dfs_allocator_;
     }
+    std::optional<std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>>
+    TryCoveredBatchRead(const std::vector<std::string>& keys);
     bool BeginMemoryReplica();
     tl::expected<void, ErrorCode> InstallMemoryMirrorSegment(
         const Segment& segment, const UUID& owner);
@@ -1974,8 +1977,23 @@ class MasterService {
                 bool changed;
                 {
                     SpinLocker lock(&guard_->metadata().lock);
-                    changed = *initial_lease_ !=
-                              guard_->metadata().lease_->ExpiresAt();
+                    const auto& meta = guard_->metadata();
+                    const auto expires = meta.lease_->ExpiresAt();
+                    changed = *initial_lease_ != expires;
+                    if (changed && memory_ha::shadow_read_credit &&
+                        memory_ha::read_credit_scope &&
+                        !meta.soft_pin_timeout) {
+                        const int64_t now = memory_ha::ReadCreditClockMs();
+                        const int64_t remaining =
+                            std::chrono::ceil<std::chrono::milliseconds>(
+                                expires - std::chrono::system_clock::now())
+                                .count();
+                        if (now && meta.shadow_read_until_ms > now &&
+                            remaining + 2 < meta.shadow_read_until_ms - now) {
+                            changed = false;
+                            ++memory_ha::covered_reads;
+                        }
+                    }
                 }
                 if (changed)
                     service_->CaptureMemoryImage(

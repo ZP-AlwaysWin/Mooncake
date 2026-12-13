@@ -4839,6 +4839,76 @@ auto MasterService::GetReplicaList(const std::string& key,
     return resp;
 }
 
+// A key's native read guard protects the descriptor and its publication
+// stamp together. We may expose it when that exact image has a quorum
+// receipt and covers the requested lease. Unrelated SSD reports cannot
+// extend the wait. Misses, pending images and uncovered leases use the
+// ordinary striped path. A current term proof is still required at reply.
+std::optional<std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>>
+MasterService::TryCoveredBatchRead(const std::vector<std::string>& keys) {
+    using namespace memory_ha;
+    if (!finish_leader()) return std::nullopt;
+    auto* ns = namespaces_.Lookup(TenantId::Default());
+    if (!ns) return std::nullopt;
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> out;
+    out.reserve(keys.size());
+    int64_t mem_count = 0, mem_bytes = 0, disk_count = 0, disk_bytes = 0;
+    std::shared_lock state(master_state_mutex_);
+    for (const auto& key : keys) {
+        auto item = ns->objects.Read(key);
+        if (!item || !item->metadata().IsValid()) return std::nullopt;
+        const auto& meta = item->metadata();
+        auto descriptors = GetReadableReplicaDescriptors(meta);
+        if (descriptors.empty()) return std::nullopt;
+        {
+            SpinLocker lock(&meta.lock);
+            const auto now = ReadCreditClockMs();
+            if (!now || meta.soft_pin_timeout || !meta.shadow_publication)
+                return std::nullopt;
+            const int64_t required_until =
+                now + int64_t(default_kv_lease_ttl_) + 250;
+            if (meta.shadow_publication->ticket.load(
+                    std::memory_order_acquire) >
+                    read_receipt_cursor.load(std::memory_order_acquire) ||
+                meta.shadow_read_until_ms < required_until) {
+                if (!meta.shadow_ram_id ||
+                    meta.confirmed_ram_until_ms < required_until)
+                    return std::nullopt;
+                std::erase_if(descriptors, [&](const auto& d) {
+                    return !d.is_memory_replica() || d.id != meta.shadow_ram_id;
+                });
+                if (descriptors.size() != 1) return std::nullopt;
+            }
+            meta.lease_->GrantReadLease(
+                std::chrono::milliseconds(default_kv_lease_ttl_));
+        }
+        if (descriptors.front().is_memory_replica()) {
+            ++mem_count;
+            mem_bytes += meta.TotalLength();
+        } else if (descriptors.front().is_local_disk_replica() ||
+                   descriptors.front().is_disk_replica()) {
+            ++disk_count;
+            disk_bytes += meta.TotalLength();
+        }
+        GetReplicaListResponse response(std::move(descriptors),
+                                        default_kv_lease_ttl_,
+                                        meta.GetPart(0).checksum());
+        response.resolved_tenant_id = std::string(TenantId::kDefaultValue);
+        out.emplace_back(std::move(response));
+    }
+    if (!finish_covered_read()) return std::nullopt;
+    auto& metrics = MasterMetricManager::instance();
+    metrics.inc_batch_get_replica_list_requests(keys.size());
+    metrics.inc_total_get_nums(keys.size());
+    metrics.inc_valid_get_nums(keys.size());
+    metrics.inc_mem_cache_hit_nums(mem_count);
+    metrics.inc_mem_cache_hit_bytes(mem_bytes);
+    metrics.inc_file_cache_hit_nums(disk_count);
+    metrics.inc_file_cache_hit_bytes(disk_bytes);
+    direct_reads += keys.size();
+    return out;
+}
+
 auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                                     const std::string& key,
                                     const ObjectMetadata& metadata,
@@ -5030,6 +5100,21 @@ MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
     return results;
 }
 
+namespace {
+// Only installed by a uniform, default-fabric HA batch while shared
+// admission pins topology. Each individual allocation still obtains its
+// registration lease, chooses placement and checks the live free space.
+thread_local const AllocatorManager* uniform_fabric = nullptr;
+struct UniformFabricScope {
+    explicit UniformFabricScope(const AllocatorManager* view)
+        : prior(uniform_fabric) {
+        uniform_fabric = view;
+    }
+    ~UniformFabricScope() { uniform_fabric = prior; }
+    const AllocatorManager* prior;
+};
+}  // namespace
+
 auto MasterService::AllocateReplicas(const std::string& key,
                                      uint64_t value_length,
                                      const ReplicateConfig& config,
@@ -5096,16 +5181,24 @@ auto MasterService::AllocateReplicas(const std::string& key,
                             << host_ordered_segments.size();
                 }
             }
-            allocator_snapshot = allocator_access.SnapshotAllocatorManager();
+            if (!uniform_fabric)
+                allocator_snapshot =
+                    allocator_access.SnapshotAllocatorManager();
         }
 
-        if (StoreHcaAffinityEnabled()) {
+        if (!uniform_fabric && StoreHcaAffinityEnabled()) {
             allocator_snapshot.SetHcaAffinity(
                 config.preferred_hca_names.value_or(
                     std::vector<std::string>{}));
         }
-        auto allocation_result = allocation_strategy_->AllocateForRequest(
-            allocator_snapshot, value_length, config, preferred_segments);
+        auto allocation_result =
+            uniform_fabric
+                ? allocation_strategy_->Allocate(
+                      *uniform_fabric, value_length, config.replica_num,
+                      preferred_segments, {}, ReplicaType::MEMORY)
+                : allocation_strategy_->AllocateForRequest(allocator_snapshot,
+                                                           value_length, config,
+                                                           preferred_segments);
 
         // Only failed or short allocations need this eviction hint. Count on
         // the retained snapshot after releasing the segment read lock, within
@@ -5117,10 +5210,12 @@ auto MasterService::AllocateReplicas(const std::string& key,
              allocation_result->size() != config.replica_num)) {
             const auto resolved = AllocationStrategy::ResolvePlacement(config);
             has_enough_memory_segments =
-                allocator_snapshot
-                    .FilterForFabric(resolved ? resolved->fabric_domain
-                                              : std::string{})
-                    .hasEnoughServingNames(config.replica_num);
+                uniform_fabric
+                    ? uniform_fabric->hasEnoughServingNames(config.replica_num)
+                    : allocator_snapshot
+                          .FilterForFabric(resolved ? resolved->fabric_domain
+                                                    : std::string{})
+                          .hasEnoughServingNames(config.replica_num);
         }
 
         if (!allocation_result.has_value()) {
@@ -5600,6 +5695,16 @@ std::optional<MasterService::PutBatchResult> MasterService::TryUniformFencedStar
     PutBatchResult results;
     results.reserve(keys.size());
     std::shared_lock state(master_state_mutex_);
+    std::optional<AllocatorManager> eligible;
+    if (!cfg.fabric_domain && !cfg.requester_self_id &&
+        !cfg.requester_placement) {
+        auto access = segment_manager_.getAllocatorAccess();
+        eligible.emplace(access.SnapshotAllocatorManager().FilterForFabric(""));
+        if (StoreHcaAffinityEnabled())
+            eligible->SetHcaAffinity(
+                cfg.preferred_hca_names.value_or(std::vector<std::string>{}));
+    }
+    UniformFabricScope batch_view(eligible ? &*eligible : nullptr);
     for (size_t i=0; i<keys.size(); ++i) {
         ObjectIdentity id{resolved, keys[i]};
         results.push_back(PutStartPrepared(client, id, sizes[i], cfg, ops[i], *plan, true));

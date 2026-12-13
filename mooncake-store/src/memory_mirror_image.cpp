@@ -232,7 +232,59 @@ void MasterService::CaptureMemoryImage(const TenantId& tenant,
             return;
         }
     }
+    const auto issued =
+        memory_ha::shadow_read_credit ? memory_ha::ReadCreditClockMs() : 0;
     auto image = MakeMemoryImage(tenant, key, metadata, state);
+    if (issued && !state.is_processing && !image.removed && image.captured_ms &&
+        !image.pin_deadline_ms && !image.object.metadata.replicas.empty()) {
+        // The follower extends relative to receipt of this image. Only its
+        // shadow lease gets extra time. Steady-state primary eviction uses
+        // the ordinary native lease. A read still waits for the FIFO receipt.
+        const int64_t span = int64_t(default_kv_lease_ttl_) + 10000;
+        image.read_deadline_ms = std::max<int64_t>(image.read_deadline_ms,
+                                                   *image.captured_ms + span);
+        SpinLocker lock(&metadata.lock);
+        uint64_t ram_id = 0;
+        for (const auto& replica : image.object.metadata.replicas) {
+            if (!replica.is_memory_replica() ||
+                replica.status != ReplicaStatus::COMPLETE)
+                continue;
+            if (ram_id) {
+                ram_id = 0;
+                break;
+            }
+            ram_id = replica.id;
+        }
+        // An SSD addition cannot alter this RAM generation. Its existing,
+        // acknowledged lease remains usable while the new disk image is in
+        // flight. Only that one RAM descriptor may use the older proof.
+        if (ram_id && ram_id == metadata.shadow_ram_id &&
+            memory_ha::AddingDiskReplica::active) {
+            if (metadata.shadow_publication &&
+                metadata.shadow_publication->ticket.load(
+                    std::memory_order_acquire) <=
+                    memory_ha::read_receipt_cursor.load(
+                        std::memory_order_acquire)) {
+                metadata.confirmed_ram_until_ms =
+                    std::max(metadata.confirmed_ram_until_ms,
+                             metadata.shadow_read_until_ms);
+            }
+        } else {
+            metadata.confirmed_ram_until_ms = 0;
+        }
+        metadata.shadow_ram_id = ram_id;
+        if (!memory_ha::capturing_read_publication)
+            memory_ha::capturing_read_publication =
+                std::make_shared<memory_ha::ReadPublication>();
+        metadata.shadow_publication = memory_ha::capturing_read_publication;
+        metadata.shadow_read_until_ms = issued + span;
+    } else if (memory_ha::shadow_read_credit) {
+        SpinLocker lock(&metadata.lock);
+        metadata.shadow_read_until_ms = 0;
+        metadata.shadow_publication.reset();
+        metadata.confirmed_ram_until_ms = 0;
+        metadata.shadow_ram_id = 0;
+    }
     if (memory_ha::discard_ram_on_failover) {
         auto& replicas = image.object.metadata.replicas;
         std::erase_if(replicas, [](const auto& r) {

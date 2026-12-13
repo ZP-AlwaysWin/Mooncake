@@ -1,4 +1,5 @@
 #pragma once
+#include "memory_fresh_scope.h"
 
 // ObjectMetadata: the per-object metadata envelope.
 //
@@ -50,6 +51,12 @@ struct ObjectMetadata {
     // Immutable identity of the original allocation, retained after RAM
     // eviction.
     uint64_t memory_ha_write_generation{0};
+    // Local CLOCK_BOOTTIME deadline of the conservative lease carried by
+    // the last enqueued image. A new object or promoted copy starts empty.
+    mutable std::shared_ptr<memory_ha::ReadPublication> shadow_publication;
+    mutable uint64_t shadow_ram_id{0};
+    mutable int64_t confirmed_ram_until_ms{0};
+    mutable int64_t shadow_read_until_ms{0};  // protected by lock
     std::string memory_ha_operation_id;
     struct SoftPinEvaluation {
         bool active{false};

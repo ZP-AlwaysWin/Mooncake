@@ -1,5 +1,6 @@
 #include "master_service.h"
 #include "memory_mirror_image.h"
+#include "memory_range_allocator.h"
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -8,7 +9,35 @@ using namespace mooncake;
     do {                                        \
         if (!(x)) throw std::runtime_error(#x); \
     } while (0)
+// Closing a range must never return bytes still writable by a paused client.
+void TestPendingWindowHandback() {
+    constexpr uintptr_t base = 0x80000000;
+    constexpr size_t size = 64 * 4096;
+    auto alloc = std::make_shared<memory_ha::MemoryRangeAllocator>(
+        "rdma-test", base, size, "127.0.0.1:1", "rdma");
+    auto buf = alloc->AllocateInWindow(4096, 8192, 4096);
+    VERIFY(buf && reinterpret_cast<uintptr_t>(buf->data()) == base + 4096);
+    VERIFY(alloc->Protect(base + 4096, 39, true));
+    VERIFY(alloc->Protect(base + 4096, 39, true));
+    VERIFY(!alloc->Protect(base + 4096, 40, false));
+    VERIFY(alloc->HasUnsettledHaSlot(1, 1));
+    VERIFY(!alloc->HasUnsettledHaSlot(0, 0));
+    buf.reset();
+    VERIFY(alloc->QuarantinedBytes() == 4096);
+    VERIFY(!alloc->HasSpaceInWindow(4096, 8192, 1));
+    VERIFY(!alloc->Adopt(base + 4096, 4096, 40));
+    VERIFY(!alloc->Adopt(base + 4096, 2048, 39));
+    buf = alloc->Adopt(base + 4096, 4096, 39);
+    VERIFY(buf && alloc->QuarantinedBytes() == 0);
+    VERIFY(alloc->HasUnsettledHaSlot(1, 1));
+    VERIFY(alloc->Protect(base + 4096, 39, false));
+    VERIFY(!alloc->HasUnsettledHaSlot(1, 1));
+    buf.reset();
+    VERIFY(alloc->HasSpaceInWindow(4096, 8192, 4096));
+    VERIFY(alloc->Healthy());
+}
 int main() {
+    TestPendingWindowHandback();
     constexpr size_t capacity = 16 * 1024 * 1024;
     auto region = std::unique_ptr<void, decltype(&free)>(
         std::aligned_alloc(4096, capacity), free);

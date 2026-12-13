@@ -47,6 +47,63 @@ class EtcdCommitAuthority final : public CommitAuthority {
                    ? CommitResult::Duplicate
                    : CommitResult::NotReady;
     }
+    using Owners = std::array<uint64_t, 64>;
+    bool LoadOwners(const std::string& id, Owners& owners) {
+        const auto key = cursor_key_ + "_window_owners/" + id;
+        std::string bytes;
+        EtcdRevisionId revision{};
+        const auto rc =
+            EtcdHelper::Get(key.data(), key.size(), bytes, revision);
+        if (rc == ErrorCode::ETCD_KEY_NOT_EXIST) {
+            owners.fill(0);
+            return true;
+        }
+        if (rc != ErrorCode::OK) return false;
+        auto decoded = struct_pack::deserialize<Owners>(bytes);
+        if (!decoded) return false;
+        owners = *decoded;
+        return true;
+    }
+    bool ChangeOwners(const std::string& id, Owners& owners, size_t f, size_t l,
+                      uint64_t from, uint64_t to, uint64_t epoch) {
+        if (!epoch || f > l || l >= owners.size()) return false;
+        const auto key = cursor_key_ + "_window_owners/" + id;
+        const auto original = owners;
+        Owners next = original;
+        for (size_t i = f; i <= l; ++i) {
+            if (original[i] != from) return false;
+            next[i] = to;
+        }
+        KvTxn txn;
+        txn.compares.push_back({leader_key_,
+                                KvCompareKind::kCreateRevisionEquals, "",
+                                static_cast<EtcdRevisionId>(epoch)});
+        // A zero table is represented only by a missing key or by an explicit
+        // zero table. Compare the observed MVCC revision to cover both.
+        if (original != Owners{}) {
+            txn.compares.push_back(
+                {key, KvCompareKind::kValueEquals,
+                 struct_pack::serialize<std::string>(original), 0});
+        } else {
+            std::string bytes;
+            EtcdRevisionId rev{};
+            auto rc = EtcdHelper::Get(key.data(), key.size(), bytes, rev);
+            if (rc == ErrorCode::ETCD_KEY_NOT_EXIST)
+                txn.compares.push_back(
+                    {key, KvCompareKind::kKeyNotExists, "", 0});
+            else if (rc == ErrorCode::OK &&
+                     bytes == struct_pack::serialize<std::string>(original))
+                txn.compares.push_back(
+                    {key, KvCompareKind::kValueEquals, bytes, 0});
+            else
+                return false;
+        }
+        txn.puts.push_back({key, struct_pack::serialize<std::string>(next)});
+        if (backend_->TxnWithResult(txn).status != KvWriteStatus::kCommitted)
+            return false;
+        owners = next;
+        return true;
+    }
     using Window = std::pair<uint64_t,uint64_t>;
     std::optional<Window> Grant(const std::string& identity, uint64_t capacity,
                                 uint64_t need, uint64_t term, bool reserve_for_successor = false,

@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include "memory_fresh_scope.h"
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -15,8 +16,12 @@ template <typename Batch>
 class EventualPublisher {
  public:
     using Sink = std::function<bool(std::vector<Batch>&)>;
-    EventualPublisher(uint64_t limit, Sink sink)
-        : limit_(limit), sink_(std::move(sink)), worker_([this] { Run(); }) {}
+    EventualPublisher(uint64_t limit, Sink sink,
+                      bool export_read_receipt = false)
+        : limit_(limit),
+          sink_(std::move(sink)),
+          export_read_receipt_(export_read_receipt),
+          worker_([this] { Run(); }) {}
     ~EventualPublisher() {
         { std::lock_guard lock(mu_); stopping_ = true; }
         work_available_.notify_one();
@@ -48,6 +53,8 @@ class EventualPublisher {
     void ConfirmGroup() {
         std::lock_guard lock(mu_);
         committed_ = active_ticket_;
+        if (export_read_receipt_)
+            read_receipt_cursor.store(committed_, std::memory_order_release);
         cv_.notify_all();
     }
     uint64_t Outstanding() const {
@@ -79,11 +86,15 @@ class EventualPublisher {
             if (!ok) { broken_ = true; cv_.notify_all(); return; }
             used_ -= weight;
             committed_ = applied_ = ticket;
+            if (export_read_receipt_)
+                read_receipt_cursor.store(committed_,
+                                          std::memory_order_release);
             cv_.notify_all();
         }
     }
     const uint64_t limit_;
     Sink sink_;
+    const bool export_read_receipt_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::condition_variable work_available_;

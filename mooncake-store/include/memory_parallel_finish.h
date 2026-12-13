@@ -1,5 +1,6 @@
 #pragma once
 #include "memory_mirror_image.h"
+#include "memory_fresh_scope.h"
 #include <array>
 #include <atomic>
 #include <functional>
@@ -16,6 +17,8 @@ inline std::array<std::mutex,1048576> finish_stripes;
 inline std::function<bool(std::vector<ObjectImage>&)> finish_commit;
 inline std::function<bool()> finish_leader;
 inline std::atomic<uint64_t> parallel_finishes{};
+inline std::atomic<uint64_t> direct_reads{};
+inline std::function<bool()> finish_covered_read;
 class FinishBatch {
     std::shared_lock<std::shared_mutex> admitted_{finish_admission};
     std::vector<std::unique_lock<std::mutex>> locked_;

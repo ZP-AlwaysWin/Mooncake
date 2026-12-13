@@ -938,8 +938,12 @@ MasterClient::BatchPutStart(
 
     if (UseMemoryHA()) {
         std::vector<std::string> operations;
+        // One random nonce per invocation. The ordinal distinguishes even
+        // duplicate keys in this batch, and retry attempts reuse these IDs.
+        const std::string prefix = UuidToString(generate_uuid()) + "/";
+        operations.reserve(keys.size());
         for (size_t i = 0; i < keys.size(); ++i)
-            operations.push_back(UuidToString(generate_uuid()));
+            operations.push_back(prefix + std::to_string(i));
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (true) {

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include "memory_parallel_finish.h"
+#include "ha_ssd_generation.h"
+#include "types.h"
 #include "memory_fresh_scope.h"
 #include <cstddef>
 #include <memory>
@@ -23,6 +25,7 @@ namespace mooncake {
 namespace rpc_worker_pool_detail {
 
 enum class PublishKind { Barrier, Reservation, Completion, DiskReport, ReadLease };
+struct ReplyNotAuthorized {};
 struct PublishScope {
     explicit PublishScope(PublishKind kind) : kind(kind), previous(current) { current = this; }
     ~PublishScope() { current = previous; }
@@ -58,7 +61,7 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
             [&]() -> Result {
                 if constexpr (Kind != PublishKind::Barrier) {
                     PublishScope scope(Kind);
-                    Result reply = [&] {
+                    Result reply = [&]() -> Result {
                         if constexpr (Kind == PublishKind::ReadLease && sizeof...(Params) == 2) {
                             const auto args = std::tie(params...);
                             if constexpr (requires { std::get<0>(args).front().c_str(); }) {
@@ -71,6 +74,13 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
                                     // Hold the same sorted key stripes as concurrent
                                     // starts/completions until lease images are enqueued.
                                     // before_reply still fences and confirms the ticket.
+                                    if (memory_ha::shadow_read_credit) {
+                                        if (auto result =
+                                                service_.MemoryHaService()
+                                                    .TryCoveredBatchRead(keys))
+                                            return std::move(*result);
+                                    }
+                                    memory_ha::ReadCreditScope credit;
                                     memory_ha::FinishBatch batch(keys, tenant);
                                     return (service_.*Method)(params...);
                                 }
@@ -93,7 +103,8 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
                                             batch.only_fresh=true;
                                             items.emplace((service_.*Method)(params...));
                                             deferred=std::move(batch.deferred);
-                                        } else batch.CancelBeforeMutation();
+                                        } else
+                                            batch.CancelBeforeMutation();
                                     }
                                     if (items) {
                                         if (!deferred.empty()) {
@@ -101,16 +112,68 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
                                             auto config=conf;
                                             size_t j=0;
                                             for (size_t i=0;i<keys.size() && j<deferred.size();++i) {
-                                                if (keys[i]!=deferred[j]) continue;
+                                                if (keys[i] != deferred[j])
+                                                    continue;
                                                 config.SetKeyIds(conf,i);
                                                 (*items)[i]=service_.PutStartFenced(std::get<0>(args),keys[i],std::get<2>(args)[i],config,std::get<4>(args)[i],tenant);
                                                 ++j;
                                             }
-                                            if(j!=deferred.size()) std::_Exit(70);
+                                            if (j != deferred.size())
+                                                std::_Exit(70);
                                         }
                                         return std::move(*items);
                                     }
                                 }
+                            }
+                        }
+                        // Ordinary SSD completions change only the named
+                        // objects. Each bounded chunk retains session,
+                        // generation and mount checks. The last reply barrier
+                        // covers all preceding chunk tickets.
+                        if constexpr (Kind == PublishKind::DiskReport &&
+                                      sizeof...(Params) == 3) {
+                            const auto args = std::tie(params...);
+                            const auto& tasks = std::get<1>(args);
+                            const auto& metadata = std::get<2>(args);
+                            if (memory_ha::finish_commit && !tasks.empty() &&
+                                tasks.size() == metadata.size() &&
+                                std::all_of(metadata.begin(), metadata.end(),
+                                            [](const auto& v) {
+                                                return v.data_size >= 0;
+                                            }) &&
+                                std::all_of(
+                                    tasks.begin(), tasks.end(),
+                                    [](const auto& task) {
+                                        return memory_ha::DecodeDiskScope(
+                                                   task.tenant_id)
+                                                   .first == "default";
+                                    })) {
+                                memory_ha::AddingDiskReplica adding_disk;
+                                constexpr size_t chunk = 128;
+                                bool unmounted = false;
+                                for (size_t offset = 0; offset < tasks.size();
+                                     offset += chunk) {
+                                    const auto end =
+                                        std::min(tasks.size(), offset + chunk);
+                                    std::vector group(tasks.begin() + offset,
+                                                      tasks.begin() + end);
+                                    std::vector rows(metadata.begin() + offset,
+                                                     metadata.begin() + end);
+                                    memory_ha::FinishBatch batch(group,
+                                                                 "default");
+                                    auto partial = (service_.*Method)(
+                                        std::get<0>(args), group, rows);
+                                    if (!partial) {
+                                        if (partial.error() !=
+                                            ErrorCode::SEGMENT_NOT_FOUND)
+                                            return partial;
+                                        unmounted = true;
+                                    }
+                                }
+                                if (unmounted)
+                                    return tl::make_unexpected(
+                                        ErrorCode::SEGMENT_NOT_FOUND);
+                                return {};
                             }
                         }
                         if constexpr (Kind==PublishKind::Completion && sizeof...(Params)==5) {
@@ -125,7 +188,26 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
                         auto guard = service_.EnterMemoryTransaction();
                         return (service_.*Method)(std::move(params)...);
                     }();
-                    if (scope.before_reply) scope.before_reply();
+                    if (scope.before_reply) {
+                        try {
+                            scope.before_reply();
+                        } catch (const ReplyNotAuthorized&) {
+                            // Never return a descriptor without a current term
+                            // proof. A transient etcd delay need not kill a
+                            // healthy leader, nor grant extra lease time.
+                            if constexpr (requires {
+                                              reply.begin();
+                                              reply.end();
+                                          }) {
+                                for (auto& item : reply)
+                                    item = tl::unexpected(
+                                        ErrorCode::
+                                            UNAVAILABLE_IN_CURRENT_STATUS);
+                            } else
+                                reply = tl::unexpected(
+                                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                        }
+                    }
                     return reply;
                 } else if constexpr (GateWholeRequest && requires { service_.EnterMemoryTransaction(); }) {
                     auto memory_transaction = service_.EnterMemoryTransaction();
