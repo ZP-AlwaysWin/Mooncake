@@ -1075,7 +1075,15 @@ int main(int argc, char** argv) {
                 scope->before_reply = [&, kind, ticket, reply_epoch] {
                     const bool skip_address = kind == Kind::Reservation && address_mode != "wait";
                     if (skip_address) ++skipped_waits;
-                    if (kind != Kind::Completion && !skip_address && !(kind == Kind::Reservation ? publisher.WaitCommitted(ticket) : publisher.Wait(ticket))) {
+                    // A read exposes an address only until its replicated lease
+                    // deadline. A quorum already holds the exact frame at the
+                    // committed receipt. Election drains that frame into native
+                    // state before exposing allocation or business RPCs.
+                    const bool receipt_suffices =
+                        kind == Kind::Reservation || kind == Kind::ReadLease;
+                    if (kind != Kind::Completion && !skip_address &&
+                        !(receipt_suffices ? publisher.WaitCommitted(ticket)
+                                          : publisher.Wait(ticket))) {
                         std::cerr << "REQUEST_FENCED reason=publisher ticket=" << ticket << std::endl; std::_Exit(70);
                     }
                     if (!may_reply(reply_epoch)) {

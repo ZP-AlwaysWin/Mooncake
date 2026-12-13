@@ -19,6 +19,7 @@ class EventualPublisher {
         : limit_(limit), sink_(std::move(sink)), worker_([this] { Run(); }) {}
     ~EventualPublisher() {
         { std::lock_guard lock(mu_); stopping_ = true; }
+        work_available_.notify_one();
         cv_.notify_all();
         worker_.join();
     }
@@ -30,7 +31,7 @@ class EventualPublisher {
         auto ticket = ++submitted_;
         pending_.push_back({ticket, weight, kind, std::move(batch)});
         used_ += weight;
-        cv_.notify_all();
+        work_available_.notify_one();
         return ticket;
     }
     bool Wait(uint64_t ticket) {
@@ -58,7 +59,7 @@ class EventualPublisher {
     void Run() {
         std::unique_lock lock(mu_);
         for (;;) {
-            cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
+            work_available_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
             if (pending_.empty()) return;
             uint64_t ticket = 0, weight = 0;
             const int kind = pending_.front().kind;
@@ -85,6 +86,7 @@ class EventualPublisher {
     Sink sink_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
+    std::condition_variable work_available_;
     std::deque<Item> pending_;
     uint64_t submitted_{}, applied_{}, committed_{}, active_ticket_{}, used_{};
     bool stopping_{}, broken_{};

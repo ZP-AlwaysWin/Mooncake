@@ -40,17 +40,18 @@ struct ObjectImage {
 // Recognize only a pure primary-write completion. New replicas, changed
 // addresses/generations, session/pin transitions and existing offload tasks
 // retain the general replacement path.
-inline bool IsMemoryCompletionUpdate(ObjectImage prior,
+inline bool IsMemoryCompletionUpdate(const ObjectImage& previous,
                                      const ObjectImage& next) {
-    if (prior.removed || next.removed || !prior.processing || next.processing ||
-        prior.offload || prior.pending_tag || next.pending_tag ||
-        (prior.pending_pin &&
-         prior.pending_pin->action != SoftPinAction::PRESERVE) ||
-        next.pending_pin || prior.pin_deadline_ms || next.pin_deadline_ms ||
-        prior.object.metadata.replicas.empty() ||
-        prior.object.metadata.replicas.size() !=
+    if (previous.removed || next.removed || !previous.processing || next.processing ||
+        previous.offload || previous.pending_tag || next.pending_tag ||
+        (previous.pending_pin &&
+         previous.pending_pin->action != SoftPinAction::PRESERVE) ||
+        next.pending_pin || previous.pin_deadline_ms || next.pin_deadline_ms ||
+        previous.object.metadata.replicas.empty() ||
+        previous.object.metadata.replicas.size() !=
             next.object.metadata.replicas.size())
         return false;
+    auto prior = previous;
     for (size_t i = 0; i < prior.object.metadata.replicas.size(); ++i) {
         auto& old = prior.object.metadata.replicas[i];
         const auto& fresh = next.object.metadata.replicas[i];

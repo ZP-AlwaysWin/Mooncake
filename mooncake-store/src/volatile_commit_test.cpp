@@ -370,6 +370,23 @@ int main() {
         VERIFY(r.r2.Eligible() && r.applied[2] == r.applied[0]);
         ++n;
     }
+    {
+        Rig r;
+        auto lease = Next(r.a, "read lease for RAM address");
+        auto peers = r.Peers();
+        peers.resize(1);
+        bool receipt = false;
+        VERIFY(r.leader.CommitWithReceipt(lease, peers, std::chrono::milliseconds(1), [&] {
+            // Both copies prepared, neither apply is required to have run.
+            // A process missing the committed lease must not be eligible.
+            VERIFY(r.a.cursor == lease.next);
+            VERIFY(!r.r1.Eligible() && !r.r2.Eligible());
+            receipt = true;
+        }) == CommitResult::Ok);
+        VERIFY(receipt && r.r1.Eligible() && !r.r2.Eligible());
+        VERIFY(r.applied[1].back() == lease.payload);
+        ++n;
+    }
     std::cout << "PASS " << n
               << " volatile commit fault groups; protocol tests, not full HA "
                  "acceptance\n";
