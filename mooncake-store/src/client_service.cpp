@@ -4063,12 +4063,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     }
     // Transfer, staging and device-specific callbacks stay on the caller.
     // Only control-plane RPCs for independent keys run on the bounded lane.
-    auto transfer = [&](std::vector<PutOperation>& ops, const ReplicateConfig& chunk_config) {
+    auto transfer = [&](std::vector<PutOperation>& ops, const ReplicateConfig& chunk_config, bool group_small_writes = false) {
         StageWriteBuffersForRemoteReplicas(ops, stager);
 
         auto t0 = std::chrono::steady_clock::now();
         SubmitTransfers(ops,
-                        group_by_target || chunk_config.prefer_alloc_in_same_node);
+                        group_small_writes || group_by_target || chunk_config.prefer_alloc_in_same_node);
         WaitForTransfers(ops);
         SubmitSharedKvWrites(ops);
         SubmitDfsWrites(ops);
@@ -4103,6 +4103,19 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
                 control.enqueue([work]{(*work)();});
                 return done;
             };
+            // Both halves contain unique objects with distinct reserved
+            // destinations. Share a completion per RDMA endpoint only for
+            // small memory writes. FinalizeBatchPut still checks the term,
+            // owner and result of every transfer before publishing the key.
+            static const bool coalesce_small_writes = [] {
+                const char* setting = std::getenv("MC_RDMA_GROUP_BATCH_WRITES");
+                return setting && std::string_view(setting) == "1";
+            }();
+            const bool group_small_writes = coalesce_small_writes &&
+                std::all_of(ops.begin(), ops.end(), [](const PutOperation& op) {
+                    const auto bytes = CalculateSliceSize(op.slices);
+                    return bytes > 0 && bytes <= (256u << 10);
+                });
             constexpr size_t half=64;
             std::vector<size_t> ids(half);
             std::iota(ids.begin(),ids.end(),size_t{0});
@@ -4116,10 +4129,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
             // The task borrows the caller's ops. Join it even on an exception.
             struct Join { std::future<void>& task; ~Join(){if(task.valid()) task.wait();} } join{active};
             StartBatchPut(ops,first_config);
-            transfer(ops,first_config);
+            transfer(ops,first_config,group_small_writes);
             active.get();
             active=background([&]{FinalizeBatchPut(ops);});
-            transfer(second,second_config);
+            transfer(second,second_config,group_small_writes);
             FinalizeBatchPut(second);
             active.get();
             auto result=CollectResults(ops);
