@@ -153,6 +153,20 @@ struct RetainedEviction {
         retained_bytes = 0;
         ticket = 0;
     }
+    // Move physical ownership, never just its cursor. Parent and worker both
+    // live inside the same allocator admission epoch. The greatest ordered
+    // receipt covers all the detached replicas collected in this wave.
+    RetirementChunk HandOff() {
+        if (Held() && !ticket) std::_Exit(70);
+        return {std::exchange(ticket,0),std::exchange(buffers,{}),std::exchange(ancillary,{})};
+    }
+    void Accept(RetirementChunk item) {
+        ticket=std::max(ticket,item.ticket);
+        buffers.insert(buffers.end(),std::make_move_iterator(item.handles.begin()),
+                       std::make_move_iterator(item.handles.end()));
+        ancillary.insert(ancillary.end(),std::make_move_iterator(item.extra.begin()),
+                         std::make_move_iterator(item.extra.end()));
+    }
     void Checkpoint(uint64_t bytes) {
         retained_bytes += bytes;
         if (retained_bytes >= (32u << 20) || ancillary.size() >= 128) Release();

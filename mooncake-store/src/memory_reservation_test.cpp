@@ -1,4 +1,6 @@
 #include <future>
+#include <sys/wait.h>
+#include <unistd.h>
 #include "master_service.h"
 #include "memory_mirror_image.h"
 #include "memory_range_allocator.h"
@@ -61,6 +63,37 @@ void TestRetireUnlistedBuffer() {
     VERIFY(alloc->Healthy());
 }
 int main() {
+    {
+        using namespace memory_ha;
+        // The witness must fail closed when reclamation frees an incidental
+        // allocation with no image for that key, even if another key has a ticket.
+        pid_t child=fork();
+        VERIFY(child>=0);
+        if(child==0) {
+            RetainedEviction r;
+            r.ticket=24;
+            {RetirementWitness witness("missing",r);r.ancillary.emplace_back([]{});}
+            std::_Exit(1);
+        }
+        int status=0;
+        VERIFY(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==70);
+        std::atomic<unsigned> released=0;
+        {
+            RetainedEviction parent;
+            for(uint64_t ticket:{uint64_t{23},uint64_t{21}}) {
+                auto future=std::async(std::launch::async,[&,ticket]{
+                    RetainedEviction worker;worker.ticket=ticket;
+                    worker.ancillary.emplace_back([&]{++released;});
+                    return worker.HandOff();
+                });
+                parent.Accept(future.get());
+            }
+            VERIFY(parent.ticket==23 && released==0);
+            RetainedEviction::confirm=[&](uint64_t ticket){return ticket==23 && released==0;};
+        }
+        VERIFY(released==2);
+        RetainedEviction::confirm={};
+    }
     {
         auto allocator=std::make_shared<memory_ha::MemoryRangeAllocator>(
             "bulk-protection",0x80000000,64*4096,"local:1","rdma");

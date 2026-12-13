@@ -24,6 +24,8 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <semaphore>
+#include "thread_pool.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -7037,12 +7039,56 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
         return {};
     }
 
-    const auto query_results = client_->BatchQuery(keys);
-    return batch_get_into_internal(
-        keys, buffers, sizes, query_results,
-        [this](const std::string &endpoint, LocalDiskOffloadObjects &objects) {
-            return batch_get_into_offload_object_internal(endpoint, objects);
-        });
+    auto offload_read=[this](const std::string& endpoint,LocalDiskOffloadObjects& objects) {
+        return batch_get_into_offload_object_internal(endpoint,objects);
+    };
+    static const bool pipeline=[] {
+        const auto* ha=std::getenv("MC_MEMORY_HA");
+        const auto* opt=std::getenv("MC_MEMORY_HA_SDK_PIPELINE_READ");
+        return ha && opt && std::string_view(ha)=="1" && std::string_view(opt)=="1";
+    }();
+    if (pipeline && keys.size()==128 && client_->GetProtocol()=="rdma") {
+        // Querying does not access the destination buffers. Transfer remains on the
+        // original caller thread, and equal keys or overlapping buffers retain the
+        // original batch's ordering and error semantics.
+        bool safe=true;
+        std::array<std::string_view,128> names;
+        std::array<std::pair<uintptr_t,uintptr_t>,128> ranges;
+        for (size_t i=0;i<keys.size();++i) {
+            const auto start=reinterpret_cast<uintptr_t>(buffers[i]);
+            if (!start || !sizes[i] || sizes[i]>UINTPTR_MAX-start) {safe=false;break;}
+            ranges[i]={start,start+sizes[i]};names[i]=keys[i];
+        }
+        if(safe) {
+            std::sort(names.begin(),names.end());
+            std::sort(ranges.begin(),ranges.end());
+            safe=std::adjacent_find(names.begin(),names.end())==names.end() &&
+                 std::adjacent_find(ranges.begin(),ranges.end(),[](auto a,auto b){return a.second>b.first;})==ranges.end();
+        }
+        static std::counting_semaphore<2> spare(2);
+        if(safe && spare.try_acquire()) {
+            struct Release {std::counting_semaphore<2>& slots;~Release(){slots.release();}} release{spare};
+            static ThreadPool control(2);
+            constexpr size_t half=64;
+            std::vector<std::string> a(keys.begin(),keys.begin()+half),b(keys.begin()+half,keys.end());
+            auto work=std::make_shared<std::packaged_task<decltype(client_->BatchQuery(b))()>>(
+                [&]{return client_->BatchQuery(b);});
+            auto future=work->get_future();control.enqueue([work]{(*work)();});
+            struct Join {decltype(future)& task;~Join(){if(task.valid())task.wait();}} join{future};
+            auto first=batch_get_into_internal(a,{buffers.begin(),buffers.begin()+half},
+                {sizes.begin(),sizes.begin()+half},client_->BatchQuery(a),offload_read);
+            auto second_query=future.get();
+            if (std::any_of(second_query.begin(),second_query.end(),[](const auto& row){
+                    return row && row->IsLeaseExpired();
+                }))
+                second_query=client_->BatchQuery(b);
+            auto second=batch_get_into_internal(b,{buffers.begin()+half,buffers.end()},
+                {sizes.begin()+half,sizes.end()},second_query,offload_read);
+            first.insert(first.end(),std::make_move_iterator(second.begin()),std::make_move_iterator(second.end()));
+            return first;
+        }
+    }
+    return batch_get_into_internal(keys,buffers,sizes,client_->BatchQuery(keys),offload_read);
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
@@ -7248,9 +7294,40 @@ RealClient::batch_get_into_internal(
         batch_slices[op.key] = op.slices;
     }
     if (!valid_operations.empty()) {
-        // Execute batch transfer
-        const auto batch_get_results =
-            client_->BatchGet(batch_keys, batch_query_results, batch_slices);
+        // Submit the independent reads for one RDMA endpoint together. A
+        // shared transfer error fails the affected group; BatchGet keeps its
+        // normal per-object checksums and verifies each lease after transfer.
+        // Keep the original submission order for any aliased destination.
+        static const bool group_rdma_reads = [] {
+            const char* opt = std::getenv("MC_RDMA_GROUP_BATCH_READS");
+            return opt && std::string_view(opt) == "1";
+        }();
+        bool group_by_target =
+            group_rdma_reads && batch_keys.size() >= 2 && keys.size() <= 128 &&
+            valid_operations.size() == keys.size() && dedup.duplicates.empty() &&
+            client_->GetProtocol() == "rdma";
+        if (group_by_target) {
+            std::array<std::pair<uintptr_t, uintptr_t>, 128> ranges;
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const auto begin = reinterpret_cast<uintptr_t>(buffers[i]);
+                if (!begin || !sizes[i] || sizes[i] > UINTPTR_MAX - begin) {
+                    group_by_target = false;
+                    break;
+                }
+                ranges[i] = {begin, begin + sizes[i]};
+            }
+            if (group_by_target) {
+                const auto end = ranges.begin() + keys.size();
+                std::sort(ranges.begin(), end);
+                group_by_target =
+                    std::adjacent_find(ranges.begin(), end,
+                        [](const auto& left, const auto& right) {
+                            return left.second > right.first;
+                        }) == end;
+            }
+        }
+        const auto batch_get_results = client_->BatchGet(
+            batch_keys, batch_query_results, batch_slices, group_by_target);
 
         // Process transfer results
         for (size_t j = 0; j < batch_get_results.size(); ++j) {

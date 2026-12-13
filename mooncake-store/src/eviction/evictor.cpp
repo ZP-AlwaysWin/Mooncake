@@ -178,6 +178,78 @@ class Evictor::Pass {
         }
     }
 
+    // One thread owns the cursor. Only its copied entries are dispatched.
+    // StillAt and the per-key guards recheck identity after worker scheduling.
+    // Physical allocation handles are joined before advancing the cursor.
+    void RunRetainedWorkers() {
+        struct CopiedEntry {
+            metadata::EvictionIndex::Rank rank;
+            uint64_t identity;
+            std::vector<std::string> names;
+        };
+        struct Lane {
+            std::vector<CopiedEntry> entries;
+            Report report;
+            std::unique_ptr<Pass> pass;
+            std::future<memory_ha::RetirementChunk> done;
+        };
+        static ThreadPool workers(4);
+        auto& retained=*memory_ha::RetainedEviction::current;
+        bool exhausted=false;
+        while (!exhausted && !Ended() && !Met(false)) {
+            std::array<Lane,4> lanes;
+            const uint64_t remaining=aim_.NamespaceGoal(filed_)-Progress();
+            uint64_t selected=0;
+            for (auto& lane:lanes) {
+                uint64_t count=0;
+                while (!exhausted && count<128 && selected<remaining) {
+                    auto entry=cursor_.Next();
+                    if (!entry) {exhausted=true;break;}
+                    auto& copy=lane.entries.emplace_back(CopiedEntry{entry->rank,entry->identity,{}});
+                    for (auto name:entry->keys) copy.names.emplace_back(name);
+                    selected+=copy.names.size();count+=copy.names.size();
+                }
+            }
+            if (!selected) break;
+            // All tasks borrow this wave. On failure, stop before a partial
+            // pass can release storage or leave a task using a dead reference.
+            try {
+                for (auto& lane:lanes) {
+                    if(lane.entries.empty())continue;
+                    lane.pass=std::make_unique<Pass>(evictor_,ns_,cursor_,aim_,lane.report,now_);
+                    auto work=std::make_shared<std::packaged_task<memory_ha::RetirementChunk()>>([&lane]{
+                        memory_ha::RetainedEviction local;
+                        std::vector<std::string_view> names;
+                        for(const auto& entry:lane.entries)
+                            for(const auto& name:entry.names)names.push_back(name);
+                        {
+                            memory_ha::FinishBatch batch(names,lane.pass->ns_.id().value());
+                            size_t offset=0;
+                            for(const auto& e:lane.entries) {
+                                if(lane.pass->Ended())break;
+                                lane.pass->RunEntry(Entry{std::span<const std::string_view>(names).subspan(
+                                    offset,e.names.size()),e.rank,e.identity},false);
+                                offset+=e.names.size();
+                            }
+                        }
+                        return local.HandOff();
+                    });
+                    lane.done=work->get_future();workers.enqueue([work]{(*work)();});
+                }
+                uint64_t bytes=0;
+                for (auto& lane:lanes) {
+                    if(!lane.done.valid())continue;
+                    retained.Accept(lane.done.get());
+                    bytes+=lane.report.released_bytes;
+                    report_.Merge(lane.report);
+                    TakeFrom(*lane.pass);
+                }
+                retained.Checkpoint(bytes);
+            } catch (...) {std::_Exit(70);}
+        }
+        RunFallback();
+    }
+
     // Claims disjoint slot ranges across `workers` until `goal` is met, then
     // runs the soft-pin fallback serially once all worker frees have finished.
     void RunParallel(metadata::EvictionIndex::RangeCursor& ranges,
@@ -538,6 +610,16 @@ Report Evictor::RunFor(const Scope& scope, const Aim& aim) {
         const size_t i = (start + n) % namespaces.size();
         metadata::Namespace& ns = *namespaces[i];
         NamespaceScan& scan = scans[i];
+        static const bool retained_workers=[] {
+            const char* v=std::getenv("MC_MEMORY_HA_PARALLEL_RECLAIM");
+            return v && std::string_view(v)=="1";
+        }();
+        if (retained_workers && worker_threads_ != 1 && parallel_safe_ && scan.ranges && !aim.in_bytes &&
+            memory_ha::RetainedEviction::current) {
+            Pass(*this,ns,*scan.ranges,aim,report,now).RunRetainedWorkers();
+            report.workers=std::max(report.workers,uint32_t{4});
+            continue;
+        }
         if (!scan.ranges || memory_ha::RetainedEviction::current) {
             Pass(*this, ns, scan.Cursor(), aim, report, now).RunSerial();
             continue;
