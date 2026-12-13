@@ -4849,23 +4849,25 @@ std::optional<std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>>
 MasterService::TryCoveredBatchRead(const std::vector<std::string>& keys) {
     using namespace memory_ha;
     if (!finish_leader()) return std::nullopt;
+    std::shared_lock state(master_state_mutex_);
     auto* ns = namespaces_.Lookup(TenantId::Default());
     if (!ns) return std::nullopt;
-    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> out;
-    out.reserve(keys.size());
+    std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> out(
+        keys.size(), tl::unexpected(ErrorCode::REPLICA_IS_NOT_READY));
     int64_t mem_count = 0, mem_bytes = 0, disk_count = 0, disk_bytes = 0;
-    std::shared_lock state(master_state_mutex_);
-    for (const auto& key : keys) {
-        auto item = ns->objects.Read(key);
-        if (!item || !item->metadata().IsValid()) return std::nullopt;
-        const auto& meta = item->metadata();
+    // BatchRead keeps the slot's read guard for the callback and resolves
+    // contended slots afterwards. A deferred hit can arrive out of order:
+    // always write its result to the supplied input index.
+    size_t published = 0;
+    ns->objects.BatchRead(keys, [&](size_t index, const ObjectMetadata& meta) {
+        if (!meta.IsValid()) return;
         auto descriptors = GetReadableReplicaDescriptors(meta);
-        if (descriptors.empty()) return std::nullopt;
+        if (descriptors.empty()) return;
         {
             SpinLocker lock(&meta.lock);
             const auto now = ReadCreditClockMs();
             if (!now || meta.soft_pin_timeout || !meta.shadow_publication)
-                return std::nullopt;
+                return;
             const int64_t required_until =
                 now + int64_t(default_kv_lease_ttl_) + 250;
             if (meta.shadow_publication->ticket.load(
@@ -4874,11 +4876,11 @@ MasterService::TryCoveredBatchRead(const std::vector<std::string>& keys) {
                 meta.shadow_read_until_ms < required_until) {
                 if (!meta.shadow_ram_id ||
                     meta.confirmed_ram_until_ms < required_until)
-                    return std::nullopt;
+                    return;
                 std::erase_if(descriptors, [&](const auto& d) {
                     return !d.is_memory_replica() || d.id != meta.shadow_ram_id;
                 });
-                if (descriptors.size() != 1) return std::nullopt;
+                if (descriptors.size() != 1) return;
             }
             meta.lease_->GrantReadLease(
                 std::chrono::milliseconds(default_kv_lease_ttl_));
@@ -4895,9 +4897,10 @@ MasterService::TryCoveredBatchRead(const std::vector<std::string>& keys) {
                                         default_kv_lease_ttl_,
                                         meta.GetPart(0).checksum());
         response.resolved_tenant_id = std::string(TenantId::kDefaultValue);
-        out.emplace_back(std::move(response));
-    }
-    if (!finish_covered_read()) return std::nullopt;
+        out[index] = std::move(response);
+        ++published;
+    });
+    if (published != keys.size() || !finish_covered_read()) return std::nullopt;
     auto& metrics = MasterMetricManager::instance();
     metrics.inc_batch_get_replica_list_requests(keys.size());
     metrics.inc_total_get_nums(keys.size());
