@@ -1,3 +1,4 @@
+#include <charconv>
 #include "eventual_publish.h"
 #include "memory_fresh_scope.h"
 #include "memory_native_replay_queue.h"
@@ -228,7 +229,6 @@ static void RegisterCacheRpc(coro_rpc::coro_rpc_server& server,
     // generation-fenced completion and would strand reserved RAM.
     Pooled<&WrappedMasterService::ServiceReady,
            &WrappedMasterService::ExistKey, &WrappedMasterService::ProbeKey,
-           &WrappedMasterService::BatchExistKey,
            &WrappedMasterService::BatchProbeKey,
            &WrappedMasterService::BatchQueryIp,
            &WrappedMasterService::BatchReplicaClear,
@@ -257,6 +257,7 @@ static void RegisterCacheRpc(coro_rpc::coro_rpc_server& server,
            &WrappedMasterService::MarkTaskToComplete,
            &WrappedMasterService::PromotionObjectHeartbeat>(server, service,
                                                             pool);
+    pool.Register<&WrappedMasterService::BatchExistKey, true, rpc_worker_pool_detail::PublishKind::Existence>(server,service);
     pool.Register<&WrappedMasterService::GetReplicaList, true, rpc_worker_pool_detail::PublishKind::ReadLease>(server, service);
     pool.Register<&WrappedMasterService::BatchGetReplicaList, true, rpc_worker_pool_detail::PublishKind::ReadLease>(server, service);
     pool.Register<&WrappedMasterService::PutStartFenced, true, rpc_worker_pool_detail::PublishKind::Reservation>(server, service);
@@ -868,8 +869,23 @@ int main(int argc, char** argv) {
     const bool pack_commits = eventual && gossip && packing_option &&
                               std::string_view(packing_option) == "1";
     std::atomic<uint64_t> packed_frames{}, packed_transactions{};
+    // The frame size and the maximum acknowledged-but-unmirrored backlog
+    // are separate limits. A larger bounded queue absorbs short SSD-report
+    // bursts without permitting a larger RPC or relaxing reuse barriers.
+    uint64_t pending_images = 8192;
+    if (const char* setting = std::getenv("MC_MEMORY_HA_MAX_PENDING_IMAGES")) {
+        const std::string_view value(setting);
+        const auto [end, error] = std::from_chars(
+            value.data(), value.data() + value.size(), pending_images);
+        if (error != std::errc{} || end != value.data() + value.size() ||
+            pending_images < 8192 || pending_images > 32768) {
+            std::cerr << "MC_MEMORY_HA_MAX_PENDING_IMAGES must be 8192..32768"
+                      << std::endl;
+            return 2;
+        }
+    }
     EventualPublisher<TransactionImage> publisher(
-        8192,
+        pending_images,
         [&](auto& group) {
             if (fold || (address_mode == "wait" && pack_commits)) {
                 // Every nontrivial mutation that survives fresh-create capture
@@ -1169,10 +1185,31 @@ int main(int argc, char** argv) {
             bool ok=publisher.Wait(submitted) && authority.CheckLeader(term.load()) == FenceResult::Valid;
             serial_ns+=since(t);return ok;
         };
+    RetainedEviction::confirm = [&](uint64_t ticket) {
+        return publisher.WaitCommitted(ticket) && may_reply(term.load());
+    };
+    // The worker is joined before the publisher and the election client.
+    std::optional<RetirementQueue> retirement_queue;
+    const char* async_reclaim = std::getenv("MC_MEMORY_HA_ASYNC_RETIRE");
+    if (async_reclaim && std::string_view(async_reclaim)=="1" && fold && reusable) {
+        retirement_queue.emplace(RetainedEviction::confirm);
+        RetainedEviction::submit = [&](RetirementChunk chunk) {
+            retirement_queue->Submit(std::move(chunk));
+        };
+    }
+    const char* striped_disk = std::getenv("MC_MEMORY_HA_STRIPED_DISK_EVICTION");
+    if (striped_disk && std::string_view(striped_disk)=="1" && fold && reusable) {
+        RetainedEviction::begin_disk_eviction = [&] {
+            auto epoch=term.load();
+            return [&,epoch](uint64_t ticket) {
+                return publisher.WaitCommitted(ticket) && may_reply(epoch);
+            };
+        };
+    }
     std::mutex finish_publish_mutex;
     finish_covered_read = [&] {
         auto* scope = rpc_worker_pool_detail::PublishScope::current;
-        if (!scope || scope->kind != Kind::ReadLease || !eventual) return false;
+        if (!scope || (scope->kind != Kind::ReadLease && scope->kind != Kind::Existence) || !eventual) return false;
         const uint64_t epoch = term.load();
         scope->before_reply = [&, epoch] {
             if (!may_reply(epoch))
@@ -1202,6 +1239,20 @@ int main(int argc, char** argv) {
             return true;
         }
         std::lock_guard lock(finish_publish_mutex);
+        if (auto* eviction = RetainedEviction::current) {
+            if (images.empty()) {
+                // An already-deleted disk key may have an earlier tombstone
+                // queued by a different handler. Cover it before bucket reuse.
+                if (eviction->include_prior_ticket) eviction->ticket = submitted;
+                return true;
+            }
+            // Each key stripe remains held until its removal is in the FIFO.
+            // A later incarnation of this key cannot overtake this enqueue.
+            rpc_worker_pool_detail::PublishScope publication(Kind::Completion);
+            if (!submit_mutations(images)) return false;
+            eviction->ticket = submitted;
+            return true;
+        }
         if (shadow_read_credit && scope && scope->kind == Kind::ReadLease &&
             batch && images.empty() && eventual) {
             const uint64_t ticket = submitted, epoch = term.load();
@@ -1765,13 +1816,13 @@ int main(int argc, char** argv) {
             REQUIRE(native.ApplyMemoryCatalog(c));
         }
         fresh_capture_enabled=fold;
-        native.ConfigureMemoryReplication(gate);
+        native.ConfigureMemoryReplication(gate, replica.Cursor().sequence != 0);
         REQUIRE(native.ActivateMemoryReplica(term.load()));
         {
             auto initial_barrier = native.EnterMemoryTransaction();
         }
         coro_rpc::coro_rpc_server business_server(
-            8, base_port + member, bind_address, std::chrono::seconds(0), true);
+            runtime.rpc_threads, base_port + member, bind_address, std::chrono::seconds(0), true);
         RpcWorkerPool pool(16);
         RpcWorkerPool reports(3);
         RegisterCacheRpc(business_server, service, pool, reports);

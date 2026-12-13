@@ -71,6 +71,9 @@ struct ObjectGoal {
     // short of this share, and only once nothing else qualifies. A minimum
     // above the target is lowered to it.
     double min_ratio = 0;
+    // Bound the amount reclaimed while the HA allocator admission gate is
+    // held. Zero preserves the normal whole-round share.
+    uint64_t max_objects = 0;
     // Count an object queued for offload (Outcome::kOffloadQueued) as freed:
     // its memory goes once the copy lands, and a run that did not count it
     // would walk on past its share and queue everything it meets. An object

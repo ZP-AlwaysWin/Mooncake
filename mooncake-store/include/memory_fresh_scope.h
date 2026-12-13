@@ -1,10 +1,15 @@
 #pragma once
 #include <atomic>
+#include <functional>
+#include <vector>
 #include <cstdint>
 #include <ctime>
 #include <memory>
 #include <limits>
 namespace mooncake::memory_ha {
+// A cleanup path can release a RAM handle besides the one explicitly
+// detached by the reclaimer. Retain ownership until its index receipt too.
+inline thread_local std::vector<std::function<void()>>* deferred_ram_release = nullptr;
 // A native accessor holds the key for the lifetime of an admit attempt.
 inline bool fresh_capture_enabled = false;
 inline bool shadow_read_credit = false;
@@ -21,6 +26,14 @@ inline int64_t ReadCreditClockMs() {
     return int64_t(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
 }
 // Set only around positive, default-tenant SSD replica registration.
+// A skipped eviction guard only refiles the native eviction index. It has
+// never passed into the reclaimer and cannot have changed the object.
+struct UnchangedEvictionGuard {
+    static inline thread_local const void* metadata = nullptr;
+    const void* previous = metadata;
+    explicit UnchangedEvictionGuard(const void* current) { metadata = current; }
+    ~UnchangedEvictionGuard() { metadata = previous; }
+};
 struct AddingDiskReplica {
     static inline thread_local bool active = false;
     const bool previous = active;

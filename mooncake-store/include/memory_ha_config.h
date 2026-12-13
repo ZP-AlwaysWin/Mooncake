@@ -15,6 +15,7 @@ struct RuntimeConfig {
     int lease_seconds = 5, kv_lease_ms = 1000, client_ttl_seconds = 600;
     int peer_timeout_ms = 500, ack_timeout_ms = 2000, apply_workers = 4;
     int quorum_grace_ms = 30000;
+    int rpc_threads = 16;
     int bootstrap_timeout_seconds = 300, bootstrap_tail_mib = 256;
     int offloading_queue_limit = 50000;
     double offload_cap_ratio = 1.0, eviction_high_watermark_ratio = 0.9,
@@ -126,6 +127,7 @@ struct RuntimeConfig {
                 take("--eviction_high_watermark_ratio", "0.9"), 0.01, 1.0);
             c.eviction_ratio =
                 Ratio(take("--eviction_ratio", "0.05"), 0.001, 1.0);
+            c.rpc_threads = Number(take("--rpc_thread_num", "16"), 1, 256);
             c.apply_workers =
                 Number(take("--memory_ha_apply_workers", "4"), 1, 8);
             c.peer_timeout_ms =

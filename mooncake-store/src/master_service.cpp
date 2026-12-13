@@ -1,3 +1,4 @@
+#include <charconv>
 #include "ha_ssd_generation.h"
 #include "memory_range_allocator.h"
 #include "master_service.h"
@@ -4909,6 +4910,37 @@ MasterService::TryCoveredBatchRead(const std::vector<std::string>& keys) {
     return out;
 }
 
+// Existence is on the SGLang prefetch path. The answer can use a published
+// lease only while the same guarded object still has readable replicas.
+// A failed fast lookup falls back to ordinary lease publication for the RPC.
+std::optional<std::vector<tl::expected<bool, ErrorCode>>>
+MasterService::TryCoveredBatchExist(const std::vector<std::string>& keys) {
+    using namespace memory_ha;
+    if (!finish_leader()) return std::nullopt;
+    std::shared_lock state(master_state_mutex_);
+    auto* ns=namespaces_.Lookup(TenantId::Default());
+    if (!ns) return std::nullopt;
+    std::vector<tl::expected<bool,ErrorCode>> result(keys.size(),false);
+    const auto deadline=MakeReadLeaseDeadline(true);
+    bool covered=true;
+    ns->objects.BatchRead(keys,[&](size_t i,const ObjectMetadata& metadata){
+        if (!covered || !metadata.GetPart(0).length() || !HasReadableReplica(metadata)) return;
+        SpinLocker lock(&metadata.lock);
+        const auto now=ReadCreditClockMs();
+        if (!now || metadata.soft_pin_timeout || !metadata.shadow_publication ||
+            metadata.shadow_publication->ticket.load(std::memory_order_acquire)>
+                 read_receipt_cursor.load(std::memory_order_acquire) ||
+            metadata.shadow_read_until_ms<now+int64_t(default_kv_lease_ttl_)+250) {
+            covered=false;return;
+        }
+        metadata.ExtendReadLeaseTo(*deadline);
+        result[i]=true;
+    });
+    if (!covered || !finish_covered_read()) return std::nullopt;
+    MasterMetricManager::instance().inc_batch_exist_key_requests(keys.size());
+    return result;
+}
+
 auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                                     const std::string& key,
                                     const ObjectMetadata& metadata,
@@ -5855,6 +5887,8 @@ std::vector<tl::expected<void,ErrorCode>> MasterService::BatchFinishMemoryWrite(
     result.reserve(objects.size());
     if (memory_ha::FinishBatch::current && type == ReplicaType::MEMORY) {
         std::shared_lock lock(master_state_mutex_);
+        memory_ha::FinishBatch::current->completing_unique_ram =
+            memory_ha::FinishBatch::current->Distinct(objects.size());
         for(size_t i=0;i<objects.size();++i)
             result.push_back(FinishMemoryWriteLocked(client,objects[i],tenant,type,generations[i]));
     } else for(size_t i=0;i<objects.size();++i)
@@ -7070,6 +7104,35 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchEvictDiskReplica(
     // replicas. Keep the per-item results ordered, but let waiting writes
     // enter between committed chunks. No object lock crosses this boundary.
     constexpr size_t kEvictionChunk = 128;
+    if (memory_mutation_gate_ && !enable_oplog_ && tenant_id == TenantId::Default() &&
+        replica_type == ReplicaType::LOCAL_DISK && !memory_ha::FinishBatch::current &&
+        memory_ha::RetainedEviction::begin_disk_eviction) {
+        auto may_reuse_disk = memory_ha::RetainedEviction::begin_disk_eviction();
+        uint64_t last = 0;
+        for (size_t first=0; first<keys.size(); first+=kEvictionChunk) {
+            auto names=std::span<const std::string>(keys).subspan(first,
+                std::min(kEvictionChunk,keys.size()-first));
+            std::shared_lock gate(memory_ha::finish_admission);
+            memory_ha::RetainedEviction retire;
+            retire.include_prior_ticket = true;
+            {
+                memory_ha::FinishBatch locked(names,tenant_id.value());
+                for(const auto& key:names) {
+                    memory_ha::RetirementWitness witness(key,retire);
+                    results.push_back(EvictDiskReplica(client_id,key,tenant_id,replica_type));
+                }
+            }
+            last=std::max(last,retire.ticket);
+            // An unreferenced disk bucket remains the Store's responsibility
+            // until this RPC returns. A RAM handle incidentally dropped by
+            // invalid-object cleanup still needs its own physical hold.
+            gate.unlock();
+            if (!retire.Held()) retire.ticket=0;
+        }
+        if (!may_reuse_disk(last))
+            for(auto& item:results) item=tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        return results;
+    }
     for (size_t begin = 0; begin < keys.size(); begin += kEvictionChunk) {
         auto memory_transaction = EnterMemoryTransaction();
         const size_t end = std::min(begin + kEvictionChunk, keys.size());
@@ -10126,7 +10189,9 @@ void MasterService::EvictionThreadFunc() {
     VLOG(1) << "action=eviction_thread_started";
 
     auto& coordinator = memory_eviction_->coordinator;
-    auto needs_mem_eviction = [this, &coordinator](double ratio) {
+    std::optional<double> drain_to_ratio;
+    auto needs_mem_eviction = [this, &coordinator, &drain_to_ratio](double ratio) {
+        if (drain_to_ratio && ratio > *drain_to_ratio) return true;
         return ratio > eviction_high_watermark_ratio_ ||
                (need_mem_eviction_.load(std::memory_order_relaxed) &&
                 eviction_ratio_ > 0.0 &&
@@ -10164,7 +10229,15 @@ void MasterService::EvictionThreadFunc() {
             double evict_ratio_lowerbound =
                 std::max(evict_ratio_target * 0.5,
                          used_ratio - eviction_high_watermark_ratio_);
+            if (memory_mutation_gate_ && above_hwm_before && !drain_to_ratio &&
+                !offload_config_.ShouldOffloadOnEvict()) {
+                drain_to_ratio = std::max(0.0,
+                    eviction_high_watermark_ratio_ * (1.0 - eviction_ratio_));
+            }
             mem_freed = BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
+            if (!mem_freed || (drain_to_ratio &&
+                segment_manager_.GetMemoryUsage().used_ratio() <= *drain_to_ratio))
+                drain_to_ratio.reset();
             const bool above_hwm_after =
                 segment_manager_.GetMemoryUsage().used_ratio() >
                 eviction_high_watermark_ratio_;
@@ -10242,7 +10315,7 @@ void MasterService::EvictionThreadFunc() {
 
         const bool keep_draining =
             mem_freed && segment_manager_.GetMemoryUsage().used_ratio() >
-                             eviction_high_watermark_ratio_;
+                             drain_to_ratio.value_or(eviction_high_watermark_ratio_);
         coordinator.WaitForNextCycle(keep_draining);
     }
 
@@ -10274,6 +10347,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             auto guard = ns.objects.Read(key);
             if (!guard) continue;
             const auto& state = guard->state();
+            ObserveHaTaskStart(guard->metadata(), state);
             const auto due = [&](const auto& task) {
                 return task && task->start_time + put_start_release_timeout_sec_ <= now;
             };
@@ -10559,15 +10633,72 @@ bool MasterService::BatchEvict(double evict_ratio_target,
     // was deferred, go first, so the round judges what is left.
     const auto now = std::chrono::system_clock::now();
     uint64_t freed_expired_bytes = 0;
-    VisitNamespaces(
-        [&](const TenantId& /*tenant_id*/, metadata::Namespace& ns) {
+    // Allocation failures can request a new pressure round immediately. An
+    // in-flight timeout sweep walks every pending object under HA admission.
+    // Bound only this opportunistic sweep: delay cleanup of a newly expired
+    // task by at most one second. The regular timeout sweep is independent.
+    const auto steady_now = std::chrono::steady_clock::now();
+    const auto cutoff = std::chrono::floor<std::chrono::milliseconds>(
+        (now - put_start_release_timeout_sec_).time_since_epoch()).count();
+    if (!memory_mutation_gate_ ||
+        (steady_now >= next_pressure_task_sweep_ &&
+         oldest_ha_task_ms_.load(std::memory_order_relaxed) <= cutoff)) {
+        if (memory_mutation_gate_) {
+            // Exclusive HA admission covers all namespaces through the sweep.
+            // Visits and subsequent write-guard releases lower this bound.
+            // Removed work may leave an early bound, never a late one.
+            oldest_ha_task_ms_.store(INT64_MAX, std::memory_order_relaxed);
+            const auto timeout_ms = std::chrono::duration_cast<
+                std::chrono::milliseconds>(put_start_release_timeout_sec_);
+            next_pressure_task_sweep_ = steady_now +
+                std::min(std::chrono::milliseconds(1000), timeout_ms / 16);
+        }
+        VisitNamespaces([&](const TenantId&, metadata::Namespace& ns) {
             freed_expired_bytes += DiscardExpiredProcessingReplicas(ns, now);
         });
+    }
     const uint64_t released_discarded = ReleaseExpiredDiscardedReplicas(now);
+    static const bool concurrent_reclaim = [] {
+        const char* value = std::getenv("MC_MEMORY_HA_CONCURRENT_RECLAIM");
+        return value && std::string_view(value) == "1";
+    }();
+    // Bound the directory walk independently of physical release checkpoints.
+    // Larger passes avoid repeatedly reopening admission under sustained pressure.
+    static const uint32_t pass_limit = [] {
+        const char* v=std::getenv("MC_MEMORY_HA_EVICTION_PASS_KEYS");
+        if (!v) return 4096u;
+        unsigned n=0;std::string_view value(v);
+        auto [end,ec]=std::from_chars(value.data(),value.data()+value.size(),n);
+        if (ec!=std::errc{} || end!=value.end() || n<4096 || n>65536)
+            throw std::invalid_argument("MC_MEMORY_HA_EVICTION_PASS_KEYS must be 4096..65536");
+        return n;
+    }();
+    std::optional<std::shared_lock<memory_ha::AdmissionMutex>> reclaim_admission;
+    std::optional<memory_ha::RetainedEviction> retained;
+    if (concurrent_reclaim && group_ram_eviction && memory_mutation_gate_ &&
+        !enable_oplog_ && !offload_config_.ShouldOffloadOnEvict() &&
+        memory_ha::RetainedEviction::confirm && !memory_ha::discard_ram_on_failover) {
+        // Finish timeout cleanup under its original exclusive protocol before
+        // changing lock order. Fresh writes can now run beside the cursor.
+        shared_lock.unlock();
+        memory_transaction.reset();
+        reclaim_admission.emplace(memory_ha::finish_admission);
+        shared_lock.lock();
+        retained.emplace();
+    }
     const eviction::Report report = memory_eviction_->evictor.Run(
         eviction::Scope::All(),
         eviction::ObjectGoal{.target_ratio = evict_ratio_target,
-                             .min_ratio = evict_ratio_lowerbound});
+                             .min_ratio = evict_ratio_lowerbound,
+                             .max_objects = group_ram_eviction && memory_mutation_gate_ &&
+                                 !offload_config_.ShouldOffloadOnEvict() ? pass_limit : 0u});
+    if (retained) {
+        shared_lock.unlock();
+        reclaim_admission.reset();
+        // Detached native Buffer handles cannot be reused while a prior
+        // servable shadow still names them. Certify before releasing them.
+        retained.reset();
+    }
     const bool made_progress = report.MadeProgress() || released_discarded > 0;
     const bool has_pending_async_reclaim =
         (enable_oplog_ && report.released_bytes > 0) ||
@@ -12240,7 +12371,8 @@ void MasterService::OnKvBeforeTearDown(const TenantId& tenant_id,
 
 void MasterService::OnKvWriteRelease(const TenantId& tenant_id,
                                      const route::WriteGuard& guard) {
-    if (memory_mutation_gate_ && guard.has_object())
+    if (memory_mutation_gate_ && guard.has_object() &&
+        memory_ha::UnchangedEvictionGuard::metadata != &guard.metadata())
         CaptureMemoryImage(tenant_id, guard.key(), guard.metadata(),
                            guard.state());
     if (!kv_events_enabled_ && !kv_track_tenant_epochs_) {

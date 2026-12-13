@@ -220,7 +220,7 @@ CommitResult VolatileCommitCoordinator::CommitWithReceipt(
         counter += std::chrono::duration_cast<std::chrono::microseconds>(now - start).count();
         start = now;
     };
-    auto local = local_.Prepare(frame);
+    auto local = local_.Stage(frame, false);
     if (!Ack(local)) return local;
     auto round = std::make_shared<QuorumRound>(std::move(frame));
     struct CloseOnExit {
@@ -317,7 +317,7 @@ CommitResult VolatileCommitCoordinator::CommitWithReceipt(
         round->published = true;
         round->changed.notify_all();
     }
-    if (!Ack(local_.ApplyCommitted())) return CommitResult::ApplyFailed;
+    if (!Ack(local_.ApplyLocalReceipt(round->frame.next))) return CommitResult::ApplyFailed;
     if (!wait_remote(&QuorumRound::applied)) return CommitResult::CommitUnknown;
     if (waiting_for_quorum_.load() &&
         authority_.CheckLeader(round->frame.next.producer_term) != FenceResult::Valid)

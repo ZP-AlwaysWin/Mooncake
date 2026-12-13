@@ -1,5 +1,6 @@
 #pragma once
 #include "allocator.h"
+#include "memory_fresh_scope.h"
 #include <array>
 #include <vector>
 #include <map>
@@ -58,6 +59,43 @@ class MemoryRangeAllocator final
         }
         return nullptr;
     }
+    // Reserve adjacent, separately tracked buffers in one granted window.
+    // The RPC owns every undispatched handle and frees it before admission
+    // unlocks. A failed partial construction must never expose an address.
+    std::vector<std::unique_ptr<AllocatedBuffer>> AllocateBurst(
+        size_t first, size_t end, size_t size, size_t desired) {
+        std::vector<std::unique_ptr<AllocatedBuffer>> handles;
+        if (!size || !desired || desired > 32 || first>=end || end>capacity_) return handles;
+        handles.reserve(desired);
+        std::lock_guard lock(mu_);
+        if (faulted_) return handles;
+        const uintptr_t start=base_+first, limit=base_+end;
+        auto it=free_.upper_bound(start);
+        if(it!=free_.begin()) --it;
+        for(;it!=free_.end() && it->first<limit;++it) {
+            const auto begin=it->first, finish=it->first+it->second.size;
+            const auto lo=std::max(start,begin), hi=std::min(limit,finish);
+            if (hi<=lo) continue;
+            const auto count=std::min<size_t>(desired,(hi-lo)/size);
+            if (!count) continue;
+            try {
+                const auto after=lo+count*size;
+                EraseFree(it);
+                if(begin<lo) AddFree(begin,lo-begin);
+                if(after<finish) AddFree(after,finish-after);
+                auto owner=shared_from_this();
+                for(size_t i=0;i<count;++i) {
+                    const uintptr_t address=lo+i*size;
+                    if(!InsertAllocation(address,size,0)) std::terminate();
+                    handles.emplace_back(std::make_unique<AllocatedBuffer>(owner,
+                        reinterpret_cast<void*>(address),size));
+                    RecordAllocation(size);
+                }
+            } catch (...) { std::terminate(); }
+            break;
+        }
+        return handles;
+    }
     std::unique_ptr<AllocatedBuffer> Adopt(uintptr_t address, size_t size,
                                            uint64_t replica_id = 0) {
         std::lock_guard lock(mu_);
@@ -84,12 +122,23 @@ class MemoryRangeAllocator final
         return ReserveLocked(address, size, it);
     }
     void deallocate(AllocatedBuffer* buffer) override {
+        auto address = reinterpret_cast<uintptr_t>(buffer->data());
+        auto bytes = buffer->size();
+        if (deferred_ram_release) {
+            deferred_ram_release->emplace_back([self = shared_from_this(), address, bytes] {
+                self->ReleaseAddress(address, bytes);
+            });
+            return;
+        }
+        ReleaseAddress(address, bytes);
+    }
+   private:
+    void ReleaseAddress(uintptr_t address, size_t bytes) {
         std::lock_guard lock(mu_);
         if (faulted_)
             return;  // retain uncertain space; a faulted replica cannot promote
-        auto address = reinterpret_cast<uintptr_t>(buffer->data());
         Allocation* record = FindAllocation(address);
-        if (!record || record->length != buffer->size()) {
+        if (!record || record->length != bytes) {
             faulted_ = true;
             return;
         }
@@ -120,6 +169,7 @@ class MemoryRangeAllocator final
             faulted_ = true;
         }  // destructor path must not throw
     }
+   public:
     size_t HaSlotSize() const {
         const size_t raw = 1 + (capacity_ - 1) / 64;
         return (1 + (raw - 1) / 4096) * 4096;
@@ -144,8 +194,27 @@ class MemoryRangeAllocator final
             if (uncertain_[i]) return true;
         return false;
     }
+    struct Protection {
+        uintptr_t address;
+        uint64_t generation;
+        bool pending;
+    };
     bool Protect(uintptr_t address, uint64_t replica_id, bool pending) {
         std::lock_guard lock(mu_);
+        return ProtectLocked(address, replica_id, pending);
+    }
+    // An invalid generation is fatal to the caller. Successful entries before
+    // it remain protected, and the caller must not publish any part of the batch.
+    bool ProtectBatch(const std::vector<Protection>& records) {
+        std::lock_guard lock(mu_);
+        for (const auto& record : records) {
+            if (!ProtectLocked(record.address, record.generation, record.pending))
+                return false;
+        }
+        return true;
+    }
+   private:
+    bool ProtectLocked(uintptr_t address, uint64_t replica_id, bool pending) {
         Allocation* record = FindAllocation(address);
         if (!record || !replica_id) return false;
         if (record->pending_generation && record->pending_generation != replica_id)
@@ -163,6 +232,7 @@ class MemoryRangeAllocator final
         record->pending_generation = pending ? replica_id : 0;
         return true;
     }
+   public:
     size_t QuarantinedBytes() const {
         std::lock_guard lock(mu_);
         size_t n = 0;

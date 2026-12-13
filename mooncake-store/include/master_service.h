@@ -137,7 +137,7 @@ class MasterService {
                                                       const TenantId&,
                                                       uint64_t);
     void ConfigureMemoryReplication(
-        std::shared_ptr<memory_ha::MutationGate> gate);
+        std::shared_ptr<memory_ha::MutationGate> gate, bool has_history = true);
     std::optional<memory_ha::MutationGate::Scope> EnterMemoryTransaction()
         const;
     memory_ha::CatalogImage ExportMemoryCatalog();
@@ -165,6 +165,8 @@ class MasterService {
     }
     std::optional<std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>>
     TryCoveredBatchRead(const std::vector<std::string>& keys);
+    std::optional<std::vector<tl::expected<bool, ErrorCode>>>
+    TryCoveredBatchExist(const std::vector<std::string>& keys);
     bool BeginMemoryReplica();
     tl::expected<void, ErrorCode> InstallMemoryMirrorSegment(
         const Segment& segment, const UUID& owner);
@@ -1801,6 +1803,12 @@ class MasterService {
 
     std::shared_ptr<memory_ha::MutationGate> memory_mutation_gate_;
     bool memory_replication_enabled_{false};
+    // Protected by the HA mutation gate. Ordinary eviction and quarantined
+    // buffer releases still run on every pressure cycle.
+    std::chrono::steady_clock::time_point next_pressure_task_sweep_{};
+    mutable std::atomic<int64_t> oldest_ha_task_ms_{INT64_MAX};
+    void ObserveHaTaskStart(const ObjectMetadata&, const route::ObjectState&) const;
+
 
     // Helper class for accessing metadata with automatic locking and cleanup
     //

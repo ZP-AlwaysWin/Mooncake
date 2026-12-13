@@ -2,6 +2,7 @@
 #include <algorithm>
 #include "memory_fresh_scope.h"
 #include <condition_variable>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -70,6 +71,15 @@ class EventualPublisher {
             if (pending_.empty()) return;
             uint64_t ticket = 0, weight = 0;
             const int kind = pending_.front().kind;
+            // Amortize one authority update across a short burst. Neither
+            // snapshots nor isolated barriers are delayed, and the bound on
+            // outstanding, potentially lost mutations stays unchanged.
+            if (export_read_receipt_ && kind && used_ < 4096) {
+                work_available_.wait_for(lock, std::chrono::microseconds(1500), [&] {
+                    return stopping_ || broken_ || used_ >= 4096 ||
+                           pending_.back().kind != kind;
+                });
+            }
             std::vector<Batch> group;
             do {
                 auto& item = pending_.front();

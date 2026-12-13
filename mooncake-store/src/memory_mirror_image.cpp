@@ -60,6 +60,7 @@ memory_ha::ObjectImage MasterService::MakeMemoryImage(
     auto& out=image.object.metadata;
     out.client_id=metadata.client_id;
     out.size=metadata.TotalLength();
+    out.replicas.reserve(metadata.GetAllReplicas().size());
     for (const auto& replica:metadata.GetAllReplicas())
         out.replicas.push_back(replica.get_descriptor());
     out.group_id=metadata.group_id;
@@ -183,11 +184,14 @@ tl::expected<void,ErrorCode> MasterService::RestoreMemoryEnvelope(MetadataAccess
 
 namespace mooncake {
 void MasterService::ConfigureMemoryReplication(
-    std::shared_ptr<memory_ha::MutationGate> gate) {
+    std::shared_ptr<memory_ha::MutationGate> gate, bool has_history) {
     if (GetRestoreLifecycleState() != RestoreLifecycleState::kRecovering ||
         enable_oplog_)
         throw std::runtime_error(
             "configure memory replication before serving only");
+    // A promoted/recovered catalog may predate this sampler. Force its
+    // first pressure sweep. Fresh empty generations can start with no work.
+    oldest_ha_task_ms_.store(has_history ? INT64_MIN : INT64_MAX);
     memory_replication_enabled_ = true;
     memory_mutation_gate_ = std::move(gate);
 }
@@ -197,16 +201,51 @@ MasterService::EnterMemoryTransaction() const {
     if (memory_mutation_gate_) return memory_mutation_gate_->Enter();
     return std::nullopt;
 }
+void MasterService::ObserveHaTaskStart(const ObjectMetadata& metadata,
+                                       const route::ObjectState& state) const {
+    int64_t start = INT64_MAX;
+    auto observe = [&](auto when) {
+        start = std::min<int64_t>(start, std::chrono::floor<
+            std::chrono::milliseconds>(when.time_since_epoch()).count());
+    };
+    if (state.is_processing) {
+        if (!metadata.IsValid() || metadata.AllReplicas(&Replica::fn_is_completed))
+            start = INT64_MIN;
+        else
+            observe(metadata.put_start_time);
+    }
+    if (state.replication_task) observe(state.replication_task->start_time);
+    if (state.offloading_task) observe(state.offloading_task->start_time);
+    if (state.promotion_task) observe(state.promotion_task->start_time);
+    if (start == INT64_MAX) return;
+    auto prior = oldest_ha_task_ms_.load(std::memory_order_relaxed);
+    while (start < prior && !oldest_ha_task_ms_.compare_exchange_weak(
+               prior, start, std::memory_order_relaxed)) {}
+}
 void MasterService::CaptureMemoryImage(const TenantId& tenant,
                                        const std::string& key,
                                        const ObjectMetadata& metadata,
                                        const route::ObjectState& state) const {
     if (!memory_mutation_gate_) return;
+    ObserveHaTaskStart(metadata, state);
     bool only_pending=!metadata.GetAllReplicas().empty();
     for (const auto& replica:metadata.GetAllReplicas()) {
         if (!replica.is_memory_replica()) {only_pending=false;continue;}
         const auto& buf=std::get<MemoryReplicaData>(replica.data_).buffer;
         auto owner=buf?std::dynamic_pointer_cast<memory_ha::MemoryRangeAllocator>(buf->getAllocator()):nullptr;
+        auto* batch=memory_ha::FinishBatch::current;
+        const bool fresh = batch && batch->only_fresh &&
+            memory_ha::fresh_object==&metadata && replica.is_processing();
+        const bool completed = batch && batch->completing_unique_ram &&
+            replica.status()==ReplicaStatus::COMPLETE && !state.is_processing;
+        // Only the single-RAM, fresh/finished case retains exclusive ownership
+        // of this key through batch flush. All other mutations protect inline.
+        if (owner && (fresh || completed) && metadata.GetAllReplicas().size()==1) {
+            batch->StageProtection(std::move(owner),
+                {reinterpret_cast<uintptr_t>(buf->data()),replica.id(),replica.is_processing()});
+            only_pending &= replica.is_processing();
+            continue;
+        }
         if (!owner || !owner->Protect(reinterpret_cast<uintptr_t>(buf->data()),
                                       replica.id(),replica.is_processing()))
             memory_mutation_gate_->Fail("cannot protect owned RAM address");

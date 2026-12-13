@@ -1,4 +1,6 @@
 #include "eviction/evictor.h"
+#include "memory_fresh_scope.h"
+#include "memory_parallel_finish.h"
 
 #include <glog/logging.h>
 
@@ -64,20 +66,23 @@ struct Evictor::Aim {
             return released >= target_bytes;
         }
         const double ratio = fallback ? min_ratio : target_ratio;
-        return evicted >= static_cast<uint64_t>(std::ceil(filed * ratio));
+        const auto target = static_cast<uint64_t>(std::ceil(filed * ratio));
+        return evicted >= (max_objects ? std::min(max_objects, target) : target);
     }
 
     uint64_t NamespaceGoal(uint64_t filed) const {
         if (in_bytes) {
             return target_bytes;
         }
-        return static_cast<uint64_t>(std::ceil(filed * target_ratio));
+        const auto target = static_cast<uint64_t>(std::ceil(filed * target_ratio));
+        return max_objects ? std::min(max_objects, target) : target;
     }
 
     // Set for a ByteGoal, which uses `target_bytes` alone.
     bool in_bytes = false;
     double target_ratio = 0;
     double min_ratio = 0;
+    uint64_t max_objects = 0;
     uint64_t target_bytes = 0;
     // Objects queued for offload count as evicted, their pinned bytes as
     // released.
@@ -120,6 +125,11 @@ class Evictor::Pass {
     // entry and go together, one key lock at a time, in the walk and in the
     // fallback alike.
     void RunSerial() {
+        if (memory_ha::RetainedEviction::current) {
+            RunShared();
+            RunFallback();
+            return;
+        }
         while (!Ended() && !Met(/*fallback=*/false)) {
             std::optional<Entry> entry = cursor_.Next();
             if (!entry) {
@@ -128,6 +138,44 @@ class Evictor::Pass {
             RunEntry(*entry, /*nonblocking=*/false);
         }
         RunFallback();
+    }
+
+    // A cursor may reuse the span returned by Next(). Own both its names and
+    // the incarnation to recheck before acting under the normal object lock.
+    void RunShared() {
+        struct Saved {
+            metadata::EvictionIndex::Rank rank;
+            uint64_t identity;
+            std::vector<std::string> names;
+        };
+        bool exhausted = false;
+        while (!exhausted && !Ended() && !Met(false)) {
+            std::vector<Saved> entries;
+            std::vector<std::string_view> names;
+            size_t count = 0;
+            while (count < 128) {
+                auto e = cursor_.Next();
+                if (!e) { exhausted = true; break; }
+                auto& saved = entries.emplace_back(Saved{e->rank,e->identity,{}});
+                for (auto name : e->keys) saved.names.emplace_back(name);
+                count += saved.names.size();
+            }
+            for (const auto& e : entries)
+                for (const auto& name : e.names) names.emplace_back(name);
+            if (names.empty()) continue;
+            const auto before = report_.released_bytes;
+            {
+            memory_ha::FinishBatch batch(names,ns_.id().value());
+            size_t offset = 0;
+            for (const auto& e : entries) {
+                if (Ended() || Met(false)) break;
+                RunEntry(Entry{std::span<const std::string_view>(names).subspan(
+                    offset,e.names.size()),e.rank,e.identity},false);
+                offset += e.names.size();
+            }
+            }
+            memory_ha::RetainedEviction::current->Checkpoint(report_.released_bytes - before);
+        }
     }
 
     // Claims disjoint slot ranges across `workers` until `goal` is met, then
@@ -204,6 +252,10 @@ class Evictor::Pass {
             if (Ended() || Met(/*fallback=*/true)) {
                 break;
             }
+            const auto before = report_.released_bytes;
+            std::optional<memory_ha::FinishBatch> batch;
+            if (memory_ha::RetainedEviction::current)
+                batch.emplace(refs,ns_.id().value());
             for (const route::ObjectRef& ref : refs) {
                 if (Ended()) {
                     break;
@@ -212,6 +264,9 @@ class Evictor::Pass {
                 // never judged.
                 Evict(ns_.objects.Write(ref), /*entry=*/nullptr);
             }
+            batch.reset();
+            if (auto* retiring = memory_ha::RetainedEviction::current)
+                retiring->Checkpoint(report_.released_bytes - before);
         }
     }
 
@@ -254,23 +309,34 @@ class Evictor::Pass {
             return;
         }
         // Freed as this returns, after the lock is let go.
-        const std::vector<Replica> detached = EvictLocked(*hold, entry);
+        std::optional<memory_ha::RetirementWitness> witness;
+        if (auto* r=memory_ha::RetainedEviction::current)
+            witness.emplace(hold->key(),*r);
+        bool unchanged = false;
+        std::vector<Replica> detached = EvictLocked(*hold, entry, unchanged);
+        memory_ha::UnchangedEvictionGuard releasing(unchanged && hold->has_object() ? &hold->metadata() : nullptr);
         hold.reset();
+        if (auto* retained = memory_ha::RetainedEviction::current)
+            for (auto& replica : detached)
+                retained->buffers.emplace_back(std::move(replica));
     }
 
     // Reclaims the object `hold` holds if it qualifies, tears it down if that
     // left it nothing valid, and returns the replicas it took.
     std::vector<Replica> EvictLocked(const route::WriteGuard& hold,
-                                     const Entry* entry) {
+                                     const Entry* entry, bool& unchanged) {
         ++report_.visited;
         // Outside the cursor's selected rank range or no longer the same
         // entry: releasing the lock refiles the current publication.
         if (entry != nullptr && !cursor_.StillAt(hold, *entry)) {
             Skip(hold, SkipReason::kMoved);
+            unchanged = true;
             return {};
         }
         auto plan = Judge(hold, /*fallback=*/entry == nullptr);
         if (!plan) {
+            unchanged = plan.error() == SkipReason::kLeaseActive ||
+                        plan.error() == SkipReason::kHardPinned;
             return {};
         }
         auto effect = evictor_.reclaimer_.Apply(ns_, hold, *plan, report_);
@@ -373,7 +439,8 @@ Evictor::~Evictor() = default;
 Report Evictor::Run(const Scope& scope, const ObjectGoal& goal) {
     Aim aim{.target_ratio = Sanitized("evict_ratio_target", goal.target_ratio),
             .min_ratio = Sanitized("evict_ratio_lowerbound", goal.min_ratio),
-            .count_queued = goal.count_queued};
+            .max_objects = goal.max_objects,
+               .count_queued = goal.count_queued};
     if (aim.min_ratio > aim.target_ratio) {
         LOG(ERROR) << "evict_ratio_target=" << aim.target_ratio
                    << ", evict_ratio_lowerbound=" << aim.min_ratio
@@ -446,7 +513,7 @@ Report Evictor::RunFor(const Scope& scope, const Aim& aim) {
         // or KVCS DFS run) walks the serial cursor, which reads the index as
         // the walk goes, so a run that meets its goal early pays for what it
         // read.
-        if (parallel_safe_) {
+        if (parallel_safe_ || memory_ha::RetainedEviction::current) {
             // Byte goals have no key-count estimate: 0 visits all due ranks.
             scan.ranges = ns->eviction_index().ScanRanges(
                 now, [&](size_t filed) -> size_t {
@@ -471,7 +538,7 @@ Report Evictor::RunFor(const Scope& scope, const Aim& aim) {
         const size_t i = (start + n) % namespaces.size();
         metadata::Namespace& ns = *namespaces[i];
         NamespaceScan& scan = scans[i];
-        if (!scan.ranges) {
+        if (!scan.ranges || memory_ha::RetainedEviction::current) {
             Pass(*this, ns, scan.Cursor(), aim, report, now).RunSerial();
             continue;
         }

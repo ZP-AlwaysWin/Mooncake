@@ -152,6 +152,15 @@ class VolatileReplica {
     }
 
     CommitResult Prepare(const CommitFrame& frame) {
+        return Stage(frame, true);
+    }
+
+   private:
+    friend class VolatileCommitCoordinator;
+    // Local staging grants no write address, successful reply or eligibility.
+    // The coordinator subsequently proves leadership AND the previous cursor
+    // in one CAS. Peer preparations keep their independent authority check.
+    CommitResult Stage(const CommitFrame& frame, bool verify_leader) {
         std::lock_guard lock(mu_);
         if (!ready_ || faulted_) return CommitResult::NotReady;
         if (frame.payload.size() > max_payload_bytes_)
@@ -162,7 +171,7 @@ class VolatileReplica {
             frame.next.sequence != frame.previous.sequence + 1 ||
             frame.next.digest.empty() || digest_(frame) != frame.next.digest)
             return CommitResult::Invalid;
-        if (authority_.CheckLeader(frame.next.producer_term) !=
+        if (verify_leader && authority_.CheckLeader(frame.next.producer_term) !=
             FenceResult::Valid)
             return CommitResult::Fenced;
         if (last_applied_ && frame.next == cursor_)
@@ -182,13 +191,25 @@ class VolatileReplica {
         return CommitResult::Ok;
     }
 
+   public:
     CommitResult ApplyCommitted() {
         std::lock_guard lock(mu_);
         if (!ready_ || faulted_) return CommitResult::NotReady;
-        auto committed = authority_.ReadCommitted();
-        if (!committed) return CommitResult::CommitUnknown;
-        if (*committed == cursor_) return CommitResult::Duplicate;
-        if (!prepared_ || prepared_->next != *committed ||
+        const auto committed = authority_.ReadCommitted();
+        return committed ? ApplyCursorLocked(*committed) : CommitResult::CommitUnknown;
+    }
+
+   private:
+    // Called only after this coordinator proved the exact etcd CAS. This is
+    // not an RPC. A follower always independently reads the authority cursor.
+    CommitResult ApplyLocalReceipt(const CommitCursor& committed) {
+        std::lock_guard lock(mu_);
+        if (!ready_ || faulted_) return CommitResult::NotReady;
+        return ApplyCursorLocked(committed);
+    }
+    CommitResult ApplyCursorLocked(const CommitCursor& committed) {
+        if (committed == cursor_) return CommitResult::Duplicate;
+        if (!prepared_ || prepared_->next != committed ||
             prepared_->previous != cursor_)
             return CommitResult::Gap;
         try {
@@ -218,6 +239,7 @@ class VolatileReplica {
     // Freeze a locally verified catch-up target before fetching a bounded tail.
     // The authority may advance while that tail is in flight. An earlier target
     // obtained here remains a proof of commitment, not a peer's claimed index.
+   public:
     std::optional<CommitCursor> BeginCatchUp() {
         std::lock_guard lock(mu_);
         if (!ready_ || faulted_) return std::nullopt;

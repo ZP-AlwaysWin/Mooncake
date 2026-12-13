@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <memory>
 #include <functional>
+#include <future>
+#include <asio/post.hpp>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -24,8 +26,65 @@ namespace mooncake {
 
 namespace rpc_worker_pool_detail {
 
-enum class PublishKind { Barrier, Reservation, Completion, DiskReport, ReadLease };
+enum class PublishKind { Barrier, Reservation, Completion, DiskReport, ReadLease, Existence };
 struct ReplyNotAuthorized {};
+inline bool SplitHaWrites() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MC_MEMORY_HA_SPLIT_BATCH_WRITES");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+inline asio::thread_pool& HaBatchWorkers() {
+    static asio::thread_pool workers(8);
+    return workers;
+}
+template <class Run>
+auto IndependentHalves(Run run) {
+    using Half = decltype(run(size_t{}, size_t{}));
+    auto work = std::make_shared<std::packaged_task<Half()>>(
+        [&run] { return run(64,128); });
+    auto remote = work->get_future();
+    asio::post(HaBatchWorkers(), [work] { (*work)(); });
+    // RPC arguments remain alive until the worker has left all native guards.
+    // Do not leave a sibling using borrowed arguments on an exception.
+    try {
+        auto first = run(0,64);
+        return std::make_pair(std::move(first),remote.get());
+    } catch (...) {
+        if (remote.valid()) remote.wait();
+        throw;
+    }
+}
+template <class Parts, class Scope>
+auto JoinHalves(Parts halves, Scope& outer) {
+    auto& [a,b] = halves;
+    outer.before_reply = [left=std::move(a.second),right=std::move(b.second)] {
+        if (left) left();
+        if (right) right();
+    };
+    a.first.insert(a.first.end(),std::make_move_iterator(b.first.begin()),
+                   std::make_move_iterator(b.first.end()));
+    return std::move(a.first);
+}
+template <class Objects>
+bool UniqueHaKeys(const Objects& objects) {
+    std::array<std::string_view,128> names;
+    for (size_t i=0;i<names.size();++i) {
+        if constexpr (requires {objects[i].key;}) names[i]=objects[i].key;
+        else names[i]=objects[i];
+    }
+    std::sort(names.begin(),names.end());
+    return std::adjacent_find(names.begin(),names.end())==names.end();
+}
+
+inline bool BurstHaAllocations() {
+    static const bool enabled=[] {
+        const char* v=std::getenv("MC_MEMORY_HA_BURST_ALLOC");
+        return v && std::string_view(v)=="1";
+    }();
+    return enabled;
+}
 struct PublishScope {
     explicit PublishScope(PublishKind kind) : kind(kind), previous(current) { current = this; }
     ~PublishScope() { current = previous; }
@@ -62,6 +121,15 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
                 if constexpr (Kind != PublishKind::Barrier) {
                     PublishScope scope(Kind);
                     Result reply = [&]() -> Result {
+                        if constexpr (Kind == PublishKind::Existence) {
+                            auto args=std::tie(params...);
+                            if (std::get<1>(args)=="default" && !std::get<0>(args).empty() &&
+                                memory_ha::shadow_read_credit && memory_ha::finish_covered_read &&
+                                service_.MemoryHaService().CanParallelizeMemoryReads()) {
+                                if(auto credit=service_.MemoryHaService().TryCoveredBatchExist(std::get<0>(args)))
+                                    return std::move(*credit);
+                            }
+                        }
                         if constexpr (Kind == PublishKind::ReadLease && sizeof...(Params) == 2) {
                             const auto args = std::tie(params...);
                             if constexpr (requires { std::get<0>(args).front().c_str(); }) {
@@ -74,6 +142,24 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
                                     // Hold the same sorted key stripes as concurrent
                                     // starts/completions until lease images are enqueued.
                                     // before_reply still fences and confirms the ticket.
+                                    static const bool split_reads=[] {
+                                        const char* v=std::getenv("MC_MEMORY_HA_SPLIT_BATCH_READS");
+                                        return v && std::string_view(v)=="1";
+                                    }();
+                                    if (split_reads && keys.size()==128 && memory_ha::shadow_read_credit) {
+                                        auto run=[&](size_t begin,size_t end) {
+                                            PublishScope lane(Kind);
+                                            std::vector<std::string> part(keys.begin()+begin,keys.begin()+end);
+                                            auto result=service_.MemoryHaService().TryCoveredBatchRead(part);
+                                            if(!result) {
+                                                memory_ha::ReadCreditScope credit;
+                                                memory_ha::FinishBatch protected_keys(part,tenant);
+                                                result.emplace((service_.*Method)(part,tenant));
+                                            }
+                                            return std::make_pair(std::move(*result),std::move(lane.before_reply));
+                                        };
+                                        return JoinHalves(IndependentHalves(run),scope);
+                                    }
                                     if (memory_ha::shadow_read_credit) {
                                         if (auto result =
                                                 service_.MemoryHaService()
@@ -95,12 +181,47 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
                                 if (memory_ha::finish_commit && tenant=="default" && keys.size()<=128 &&
                                     !conf.group_ids && !conf.session_ids && conf.replica_num==1 &&
                                     !conf.dfs_replica_num && !conf.nof_replica_num) {
+                                    const auto& sizes=std::get<2>(args);
+                                    const auto& ids=std::get<4>(args);
+                                    if (SplitHaWrites() && keys.size()==128 && sizes.size()==128 &&
+                                        ids.size()==128 && !conf.HasPerKeyHints() && UniqueHaKeys(keys)) {
+                                        auto run = [&](size_t begin,size_t end) {
+                                            PublishScope lane(Kind);
+                                            std::decay_t<decltype(keys)> names(keys.begin()+begin,keys.begin()+end);
+                                            std::decay_t<decltype(sizes)> lengths(sizes.begin()+begin,sizes.begin()+end);
+                                            std::decay_t<decltype(ids)> ops(ids.begin()+begin,ids.begin()+end);
+                                            Result result;
+                                            std::vector<std::string> retry;
+                                            {
+                                                memory_ha::FinishBatch batch(names,tenant);
+                                                batch.only_fresh=true;
+                                                std::optional<memory_ha::AllocationBurstScope> burst;
+                                                if (BurstHaAllocations()) burst.emplace();
+                                                result=(service_.*Method)(std::get<0>(args),names,lengths,conf,ops,tenant);
+                                                retry=std::move(batch.deferred);
+                                            }
+                                            if (!retry.empty()) {
+                                                auto gate=service_.EnterMemoryTransaction();
+                                                size_t j=0;
+                                                for (size_t i=0;i<names.size() && j<retry.size();++i)
+                                                    if (names[i]==retry[j]) {
+                                                        result[i]=service_.PutStartFenced(std::get<0>(args),names[i],lengths[i],conf,ops[i],tenant);
+                                                        ++j;
+                                                    }
+                                                if (j!=retry.size()) std::_Exit(70);
+                                            }
+                                            return std::make_pair(std::move(result),std::move(lane.before_reply));
+                                        };
+                                        return JoinHalves(IndependentHalves(run),scope);
+                                    }
                                     std::optional<Result> items;
                                     std::vector<std::string> deferred;
                                     {
                                         memory_ha::FinishBatch batch(keys,tenant);
                                         if (batch.Distinct(keys.size())) {
                                             batch.only_fresh=true;
+                                            std::optional<memory_ha::AllocationBurstScope> burst;
+                                            if (BurstHaAllocations()) burst.emplace();
                                             items.emplace((service_.*Method)(params...));
                                             deferred=std::move(batch.deferred);
                                         } else
@@ -180,6 +301,26 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
                             auto args=std::tie(params...);
                             if constexpr (requires {std::get<1>(args).front().key;}) {
                                 if (memory_ha::finish_commit && std::get<4>(args)=="default" && std::get<1>(args).size()<=128) {
+                                    const auto& objects = std::get<1>(args);
+                                    const auto& generations = std::get<2>(args);
+                                    if (SplitHaWrites() && objects.size()==128 &&
+                                        generations.size()==128 && UniqueHaKeys(objects)) {
+                                        auto run = [&](size_t begin,size_t end) {
+                                            PublishScope lane(Kind);
+                                            std::decay_t<decltype(objects)> part(
+                                                objects.begin()+begin,objects.begin()+end);
+                                            std::decay_t<decltype(generations)> ids(
+                                                generations.begin()+begin,generations.begin()+end);
+                                            Result result;
+                                            {
+                                                memory_ha::FinishBatch batch(part,std::get<4>(args));
+                                                result=(service_.*Method)(std::get<0>(args),part,
+                                                    ids,std::get<3>(args),std::get<4>(args));
+                                            }
+                                            return std::make_pair(std::move(result),std::move(lane.before_reply));
+                                        };
+                                        return JoinHalves(IndependentHalves(run),scope);
+                                    }
                                     memory_ha::FinishBatch batch(std::get<1>(args),std::get<4>(args));
                                     return (service_.*Method)(std::move(params)...);
                                 }

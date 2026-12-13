@@ -32,6 +32,8 @@
 #include <sched.h>
 #include <thread>
 #include <set>
+#include <semaphore>
+#include <numeric>
 #include <utility>
 #include <vector>
 #include <ylt/struct_json/json_reader.h>
@@ -4059,22 +4061,75 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
                 keys.size(), tl::unexpected(*err));
         }
     }
-    StartBatchPut(ops, client_cfg);
-    StageWriteBuffersForRemoteReplicas(ops, stager);
+    // Transfer, staging and device-specific callbacks stay on the caller.
+    // Only control-plane RPCs for independent keys run on the bounded lane.
+    auto transfer = [&](std::vector<PutOperation>& ops, const ReplicateConfig& chunk_config) {
+        StageWriteBuffersForRemoteReplicas(ops, stager);
 
-    auto t0 = std::chrono::steady_clock::now();
-    SubmitTransfers(ops,
-                    group_by_target || client_cfg.prefer_alloc_in_same_node);
-    WaitForTransfers(ops);
-    SubmitSharedKvWrites(ops);
-    SubmitDfsWrites(ops);
-    auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                  std::chrono::steady_clock::now() - t0)
-                  .count();
-    if (metrics_) {
-        metrics_->transfer_metric.batch_put_latency_us.observe(us);
+        auto t0 = std::chrono::steady_clock::now();
+        SubmitTransfers(ops,
+                        group_by_target || chunk_config.prefer_alloc_in_same_node);
+        WaitForTransfers(ops);
+        SubmitSharedKvWrites(ops);
+        SubmitDfsWrites(ops);
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+        if (metrics_) {
+            metrics_->transfer_metric.batch_put_latency_us.observe(us);
+        }
+
+    };
+    static const bool pipeline = [] {
+        const char* v = std::getenv("MC_MEMORY_HA_SDK_PIPELINE");
+        return v && std::string_view(v)=="1";
+    }();
+    if (pipeline && MemoryHaFencedWrites() && protocol_=="rdma" && ops.size()==128 &&
+        client_cfg.replica_num==1 && !client_cfg.nof_replica_num &&
+        !client_cfg.dfs_replica_num && !client_cfg.shared_nvme_kv_replica_num &&
+        !client_cfg.prefer_alloc_in_same_node && !StoreHcaAffinityEnabled() &&
+        !client_cfg.group_ids && !client_cfg.session_ids && !client_cfg.residency_affinity_ids &&
+        !hot_cache_ && !stager && !group_by_target) {
+        std::array<std::string_view,128> names;
+        std::copy(keys.begin(), keys.end(), names.begin());
+        std::sort(names.begin(), names.end());
+        static std::counting_semaphore<2> available(2);
+        if (std::adjacent_find(names.begin(),names.end())==names.end() && available.try_acquire()) {
+            struct Release { std::counting_semaphore<2>& slots; ~Release(){slots.release();} } release{available};
+            static ThreadPool control(2);
+            auto background = [&](auto fn) {
+                auto work=std::make_shared<std::packaged_task<void()>>(std::move(fn));
+                auto done=work->get_future();
+                control.enqueue([work]{(*work)();});
+                return done;
+            };
+            constexpr size_t half=64;
+            std::vector<size_t> ids(half);
+            std::iota(ids.begin(),ids.end(),size_t{0});
+            auto first_config=client_cfg.ForKeySubset(ids);
+            std::iota(ids.begin(),ids.end(),half);
+            auto second_config=client_cfg.ForKeySubset(ids);
+            std::vector<PutOperation> second(std::make_move_iterator(ops.begin()+half),
+                                             std::make_move_iterator(ops.end()));
+            ops.erase(ops.begin()+half,ops.end());
+            auto active=background([&]{StartBatchPut(second,second_config);});
+            // The task borrows the caller's ops. Join it even on an exception.
+            struct Join { std::future<void>& task; ~Join(){if(task.valid()) task.wait();} } join{active};
+            StartBatchPut(ops,first_config);
+            transfer(ops,first_config);
+            active.get();
+            active=background([&]{FinalizeBatchPut(ops);});
+            transfer(second,second_config);
+            FinalizeBatchPut(second);
+            active.get();
+            auto result=CollectResults(ops);
+            auto tail=CollectResults(second);
+            result.insert(result.end(),std::make_move_iterator(tail.begin()),std::make_move_iterator(tail.end()));
+            return result;
+        }
     }
-
+    StartBatchPut(ops,client_cfg);
+    transfer(ops,client_cfg);
     FinalizeBatchPut(ops);
     return CollectResults(ops);
 }

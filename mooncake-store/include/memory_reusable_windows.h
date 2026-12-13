@@ -1,4 +1,5 @@
 #pragma once
+#include "memory_burst_scope.h"
 #include "memory_range_allocator.h"
 #include "volatile_etcd_authority.h"
 #include <atomic>
@@ -72,8 +73,7 @@ class ReusableWindows {
             hint = {&a, a.shared_from_this(), slot, nullptr, term};
         }
         if (hint.window && hint.window->open.load()) {
-            if (auto buf = a.AllocateInWindow(hint.window->begin,
-                                              hint.window->end, size)) {
+            if (auto buf = AllocationBurstScope::Take(a,*hint.window,size)) {
                 ++allocations;
                 return buf;
             }
@@ -87,7 +87,7 @@ class ReusableWindows {
         for (auto it = r.windows.rbegin(); it != r.windows.rend(); ++it) {
             auto& w = *it;
             if (!w->open.load()) continue;
-            if (auto buf = a.AllocateInWindow(w->begin, w->end, size)) {
+            if (auto buf = AllocationBurstScope::Take(a,*w,size)) {
                 hint.window = w;
                 ++allocations;
                 return buf;
@@ -130,7 +130,7 @@ class ReusableWindows {
                 hint.window = w;
                 r.cursor = (l + 1) % slots;
                 ++grants;
-                auto result = a.AllocateInWindow(begin, end, size);
+                auto result = AllocationBurstScope::Take(a,*w,size);
                 if (result) ++allocations;
                 return result;
             }
@@ -138,8 +138,8 @@ class ReusableWindows {
         ++blocked;
         return {};
     }
-    template <class Receipt>
-    void Retire(uint64_t term, std::shared_mutex& admission, Receipt receipt) {
+    template <class Mutex, class Receipt>
+    void Retire(uint64_t term, Mutex& admission, Receipt receipt) {
         if (!work_.exchange(false) || !term) return;
         std::vector<std::shared_ptr<Region>> regions;
         {

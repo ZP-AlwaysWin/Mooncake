@@ -1,6 +1,8 @@
+#include <future>
 #include "master_service.h"
 #include "memory_mirror_image.h"
 #include "memory_range_allocator.h"
+#include "memory_parallel_finish.h"
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -36,7 +38,69 @@ void TestPendingWindowHandback() {
     VERIFY(alloc->HasSpaceInWindow(4096, 8192, 4096));
     VERIFY(alloc->Healthy());
 }
+void TestRetireUnlistedBuffer() {
+    auto alloc = std::make_shared<memory_ha::MemoryRangeAllocator>(
+        "detached", 0x80000000, 64 * 4096, "local:1", "rdma");
+    auto buf = alloc->AllocateInWindow(4096, 8192, 4096);
+    VERIFY(buf);
+    bool receipt = false;
+    memory_ha::RetainedEviction::confirm = [&](uint64_t ticket) {
+        VERIFY(ticket == 41 && !alloc->HasSpaceInWindow(4096,8192,1));
+        receipt = true;
+        return true;
+    };
+    {
+        memory_ha::RetainedEviction retire;
+        buf.reset();
+        VERIFY(!alloc->AllocateInWindow(4096,8192,4096));
+        retire.ticket = 41;
+        retire.Checkpoint(32u << 20);
+        VERIFY(receipt && alloc->HasSpaceInWindow(4096,8192,4096));
+    }
+    memory_ha::RetainedEviction::confirm = {};
+    VERIFY(alloc->Healthy());
+}
 int main() {
+    {
+        auto allocator=std::make_shared<memory_ha::MemoryRangeAllocator>(
+            "bulk-protection",0x80000000,64*4096,"local:1","rdma");
+        auto a=allocator->AllocateInWindow(0,4096,4096);
+        auto b=allocator->AllocateInWindow(4096,8192,4096);
+        VERIFY(a && b);
+        VERIFY(allocator->ProtectBatch({{0x80000000,41,true},{0x80001000,42,true}}));
+        VERIFY(!allocator->ProtectBatch({{0x80000000,41,false},{0x80001000,41,false}}));
+        VERIFY(!allocator->HasUnsettledHaSlot(0,0));
+        VERIFY(allocator->HasUnsettledHaSlot(1,1));
+        b.reset();
+        VERIFY(allocator->QuarantinedBytes()==4096);
+        VERIFY(!allocator->AllocateInWindow(4096,8192,4096));
+    }
+    {
+        std::promise<void> ack, waiting;
+        auto unblock=ack.get_future();
+        std::atomic<bool> released{false};
+        {
+            memory_ha::RetirementQueue q([&](uint64_t t){
+                if(t!=17) return false;
+                waiting.set_value(); unblock.wait(); return true;
+            });
+            q.Submit({17,{}, {[&]{released.store(true);}}});
+            waiting.get_future().wait(); VERIFY(!released.load()); ack.set_value();
+        }
+        VERIFY(released.load());
+    }
+    {
+        auto alloc=std::make_shared<memory_ha::MemoryRangeAllocator>(
+            "burst",0x80000000,64*4096,"local:1","rdma");
+        auto held=alloc->AllocateBurst(4096,5*4096,4096,32);
+        VERIFY(held.size()==4 && !alloc->HasSpaceInWindow(4096,5*4096,1));
+        VERIFY(alloc->Protect(0x80001000,89,true));
+        held.clear();
+        VERIFY(alloc->QuarantinedBytes()==4096 && alloc->Healthy());
+        auto spare=alloc->AllocateBurst(4096,5*4096,4096,32);
+        VERIFY(spare.size()==3 && !alloc->Adopt(0x80001000,4096,90));
+    }
+    TestRetireUnlistedBuffer();
     TestPendingWindowHandback();
     constexpr size_t capacity = 16 * 1024 * 1024;
     auto region = std::unique_ptr<void, decltype(&free)>(
