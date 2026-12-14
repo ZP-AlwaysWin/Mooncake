@@ -28,6 +28,11 @@ namespace rpc_worker_pool_detail {
 
 enum class PublishKind { Barrier, Reservation, Completion, DiskReport, ReadLease, Existence };
 struct ReplyNotAuthorized {};
+// Set once, before starting the volatile leader's business listener.
+// Do not gate replica application, rollback, disk completion or heartbeat:
+// these must make progress even while the leader is waiting for quorum.
+inline std::function<bool()> cache_requests_available;
+
 inline bool SplitHaWrites() {
     static const bool enabled = [] {
         const char* value = std::getenv("MC_MEMORY_HA_SPLIT_BATCH_WRITES");
@@ -119,6 +124,28 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
         auto result = co_await coro_io::post(
             [&]() -> Result {
                 if constexpr (Kind != PublishKind::Barrier) {
+                    constexpr bool client_io =
+                        Kind == PublishKind::Reservation ||
+                        Kind == PublishKind::Completion ||
+                        Kind == PublishKind::ReadLease ||
+                        Kind == PublishKind::Existence;
+                    auto unavailable = [&]() -> Result {
+                        const auto error = tl::make_unexpected(
+                            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                        if constexpr (requires(Result r) { r.begin(); r.end(); }) {
+                            constexpr size_t index =
+                                Kind == PublishKind::Reservation ||
+                                Kind == PublishKind::Completion ? 1 : 0;
+                            return Result(std::get<index>(std::tie(params...)).size(),
+                                          error);
+                        } else {
+                            return error;
+                        }
+                    };
+                    if constexpr (client_io) {
+                        if (cache_requests_available && !cache_requests_available())
+                            return unavailable();
+                    }
                     PublishScope scope(Kind);
                     Result reply = [&]() -> Result {
                         if constexpr (Kind == PublishKind::Existence) {
@@ -347,6 +374,21 @@ class PooledHandler<Method, Service, GateWholeRequest, Kind, std::tuple<Params..
                             } else
                                 reply = tl::unexpected(
                                     ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                        }
+                    }
+                    // An RPC may have waited in the worker pool or for an
+                    // allocation. Never skip before_reply: it can own a
+                    // commit barrier, even when we must suppress success.
+                    if constexpr (client_io) {
+                        if (cache_requests_available && !cache_requests_available()) {
+                            if constexpr (requires { reply.begin(); reply.end(); }) {
+                                for (auto& item : reply)
+                                    item = tl::make_unexpected(
+                                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                                return reply;
+                            } else {
+                                return unavailable();
+                            }
                         }
                     }
                     return reply;

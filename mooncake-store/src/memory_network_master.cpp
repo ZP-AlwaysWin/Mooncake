@@ -326,7 +326,13 @@ int main(int argc, char** argv) {
                      "loss is not recoverable without rescanning.\n";
         return 0;
     }
-    const auto runtime = RuntimeConfig::Parse(argc, argv);
+    RuntimeConfig runtime;
+    try {
+        runtime = RuntimeConfig::Parse(argc, argv);
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "HA_CONFIG_ERROR " << error.what() << std::endl;
+        return 2;
+    }
     const int member = runtime.member, base_port = runtime.rpc_base,
               replication_base = runtime.replication_base;
     const auto& ns = runtime.cluster;
@@ -407,6 +413,12 @@ int main(int argc, char** argv) {
                   << ns << std::endl;
         return 2;
     }
+    if (!authority.CheckMembership(runtime.Membership())) {
+        std::cerr << "HA_MEMBERSHIP_REJECTED cluster=" << ns
+                  << " configured=" << runtime.Membership()
+                  << " reason=mismatch_or_etcd_unavailable" << std::endl;
+        return 78;
+    }
     WrappedMasterServiceConfig config;
     config.enable_oplog = false;
     config.enable_metric_reporting = false;
@@ -424,6 +436,7 @@ int main(int argc, char** argv) {
     REQUIRE(native.BeginMemoryReplica());
     std::atomic<bool> is_leader{false};
     std::atomic<bool> service_ready{false};
+    std::atomic<uint64_t> rejected_io{0};
     std::atomic<uint64_t> term{0};
     std::atomic<uint64_t> generation_limit{0};
     auto get_ids = [&](uint64_t need) {
@@ -463,7 +476,7 @@ int main(int argc, char** argv) {
             auto& lane=grant_lanes[std::hash<std::string>{}(id)%grant_lanes.size()];
             std::lock_guard lock(lane.mu);
             auto& local=lane.grants[id];
-            if (local.term != epoch) local = Grants{epoch,{}};
+            if (local.term != epoch) local = Grants{epoch, {}, {}};
             for (auto it=local.windows.rbegin(); it!=local.windows.rend(); ++it) {
                 if (auto buf = a->AllocateInWindow(it->first,it->second,size)) {
                     ref.term=epoch;ref.w=*it;
@@ -709,19 +722,36 @@ int main(int argc, char** argv) {
     std::array<uint64_t, 3> staged_follower{}, staged_leader{};
     endpoint.leader = &is_leader;
     endpoint.baseline = &baseline;
-    coro_rpc::coro_rpc_server replication_server(4, replication_base + member,
-                                                 bind_address,
-                                                 std::chrono::seconds(0), true);
-    replication_server.register_handler<
-        &ReplicationEndpoint::Prepare, &ReplicationEndpoint::Apply,
-        &ReplicationEndpoint::State, &ReplicationEndpoint::History,
-        &ReplicationEndpoint::CatchUp, &ReplicationEndpoint::BeginBaseline,
-        &ReplicationEndpoint::BeginOwnedBaseline,
-        &ReplicationEndpoint::ReadBaseline, &ReplicationEndpoint::EndBaseline,
-        &ReplicationEndpoint::ExchangeDigest>(
-        &endpoint);
-    auto replication_started = replication_server.async_start();
-    REQUIRE(!replication_started.hasResult());
+    // A replacement hostNetwork Pod can overlap the retiring listener. Never
+    // campaign until we own the replication port. YLT cannot restart an
+    // acceptor after a failed listen, so each retry uses a fresh server.
+    std::unique_ptr<coro_rpc::coro_rpc_server> replication_server;
+    const auto bind_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    for (unsigned attempt = 1;; ++attempt) {
+        replication_server = std::make_unique<coro_rpc::coro_rpc_server>(
+            4, replication_base + member, bind_address, std::chrono::seconds(0),
+            true);
+        replication_server->register_handler<
+            &ReplicationEndpoint::Prepare, &ReplicationEndpoint::Apply,
+            &ReplicationEndpoint::State, &ReplicationEndpoint::History,
+            &ReplicationEndpoint::CatchUp, &ReplicationEndpoint::BeginBaseline,
+            &ReplicationEndpoint::BeginOwnedBaseline,
+            &ReplicationEndpoint::ReadBaseline, &ReplicationEndpoint::EndBaseline,
+            &ReplicationEndpoint::ExchangeDigest>(&endpoint);
+        auto started = replication_server->async_start();
+        if (!started.hasResult()) break;
+        const bool expired = std::chrono::steady_clock::now() >= bind_deadline;
+        if (expired || attempt % 10 == 1)
+            std::cerr << "HA_LISTEN_FAILED role=replication member=" << member
+                      << " address=" << bind_address
+                      << " port=" << replication_base + member
+                      << " attempt=" << attempt << " exhausted=" << expired
+                      << std::endl;
+        if (expired) std::_Exit(78);
+        replication_server.reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
     std::vector<std::shared_ptr<PeerConnection>> connections;
     std::vector<ReplicaPeer> peers;
     for (int i = 0; i < 3; ++i)
@@ -1043,20 +1073,10 @@ int main(int argc, char** argv) {
     // All short-proof versions wait at least 200 ms after election. Limit
     // the longest proof to 80 ms, retaining 120 ms of separation even
     // with mixed 20/80 ms members. CLOCK_BOOTTIME includes suspend time.
-    constexpr unsigned max_proof_ms = 80;
     constexpr uint64_t activation_grace_ns = 200000000;
-    static_assert(max_proof_ms * 1000000ULL < activation_grace_ns / 2);
-    unsigned proof_ms = 20;
-    if (const char* setting = std::getenv("MC_MEMORY_HA_PROOF_TTL_MS")) {
-        const std::string_view value(setting);
-        const auto [end, error] = std::from_chars(
-            value.data(), value.data() + value.size(), proof_ms);
-        if (error != std::errc{} || end != value.data() + value.size() ||
-            proof_ms < 20 || proof_ms > max_proof_ms) {
-            std::cerr << "MC_MEMORY_HA_PROOF_TTL_MS must be 20..80" << std::endl;
-            return 2;
-        }
-    }
+    static_assert(RuntimeConfig::kMaxProofMs * 1000000ULL <
+                  activation_grace_ns / 2);
+    const unsigned proof_ms = runtime.proof_ms;
     const uint64_t proof_ttl_ns = uint64_t(proof_ms) * 1000000ULL;
     const auto refresh_interval = std::chrono::milliseconds(proof_ms * 3 / 5);
     std::atomic<bool> epoch_revoked{};
@@ -1389,6 +1409,7 @@ int main(int argc, char** argv) {
                      << replica.Ready() << "\nmemory_ha_replica_eligible "
                      << eligible << "\nmemory_ha_is_leader " << is_leader.load()
                      << "\nmemory_ha_service_ready " << serving
+                     << "\nmemory_ha_rejected_io_total " << rejected_io.load()
                      << "\nmemory_ha_waiting_for_quorum " << writer.WaitingForQuorum()
                      << "\nmemory_ha_retained_frames " << buffers.frames
                      << "\nmemory_ha_retained_bytes " << buffers.bytes
@@ -1468,7 +1489,11 @@ int main(int argc, char** argv) {
                                                 text.str());
             });
         auto started = metrics->async_start();
-        REQUIRE(!started.hasResult());
+        if (started.hasResult()) {
+            std::cerr << "HA_LISTEN_FAILED role=metrics port="
+                      << runtime.metrics_port << std::endl;
+            std::_Exit(78);
+        }
     }
     // All three cold-start replicas must install the empty generation before
     // initial writes. This startup pause does not run on promotion of a hot
@@ -1856,6 +1881,17 @@ int main(int argc, char** argv) {
             runtime.rpc_threads, base_port + member, bind_address, std::chrono::seconds(0), true);
         RpcWorkerPool pool(16);
         RpcWorkerPool reports(3);
+        rpc_worker_pool_detail::cache_requests_available = [&] {
+            if (service_ready.load() && !writer.WaitingForQuorum() &&
+                !shutdown_requested.load() && !epoch_revoked.load())
+                return true;
+            const auto n = ++rejected_io;
+            if ((n & (n - 1)) == 0)
+                std::cerr << "HA_IO_NOT_READY rejected=" << n
+                          << " waiting_for_quorum=" << writer.WaitingForQuorum()
+                          << std::endl;
+            return false;
+        };
         RegisterCacheRpc(business_server, service, pool, reports);
         RpcWorkerPool heartbeat_pool(2);
         MemoryHeartbeat heartbeat{native, authority, term.load(), service_ready};
@@ -1870,8 +1906,16 @@ int main(int argc, char** argv) {
                                          &store::GatherReadDirectory::Resolve>(
             &service.gather_directory);
         auto started = business_server.async_start();
-        REQUIRE(!started.hasResult());
-        REQUIRE((*election)->PublishServiceReady(lease) == ErrorCode::OK);
+        if (started.hasResult() ||
+            (*election)->PublishServiceReady(lease) != ErrorCode::OK) {
+            service_ready.store(false);
+            std::cerr << "HA_ACTIVATION_FAILED member=" << member
+                      << " port=" << base_port + member
+                      << " stage=" << (started.hasResult() ? "listen" : "publish")
+                      << std::endl;
+            (*election)->ReleaseLeadership(lease);
+            std::_Exit(70);
+        }
         service_ready.store(true);
         std::cout << "LEADER_READY time_ms=" << NowMs() << " member=" << member
                   << " term=" << term.load()
@@ -1888,9 +1932,14 @@ int main(int argc, char** argv) {
                           << std::endl;
                 std::_Exit(released == ErrorCode::OK ? 0 : 70);
             }
-            if (authority.CheckLeader(term.load()) != FenceResult::Valid) {
+            const auto fence = authority.CheckLeader(term.load());
+            if (fence != FenceResult::Valid) {
+                service_ready.store(false);
                 std::cerr << "FENCED time_ms=" << NowMs()
-                          << " reason=lease_lost" << std::endl;
+                          << " term=" << term.load() << " reason="
+                          << (fence == FenceResult::Stale ? "lease_lost"
+                                                         : "authority_unavailable")
+                          << std::endl;
                 std::_Exit(70);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));

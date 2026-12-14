@@ -31,6 +31,18 @@ class EtcdCommitAuthority final : public CommitAuthority {
         if (!backend) throw std::runtime_error("cannot connect HA authority");
         backend_ = *backend;
     }
+    // Only at startup. Never rewrite an established three-voter mapping, even
+    // when the outcome of the create transaction is unknown to this process.
+    bool CheckMembership(const std::string& membership) {
+        const auto key = cursor_key_ + "_membership_v1";
+        KvTxn txn;
+        txn.compares.push_back({key, KvCompareKind::kKeyNotExists, "", 0});
+        txn.puts.push_back({key, membership});
+        if (backend_->TxnWithResult(txn).status == KvWriteStatus::kCommitted)
+            return true;
+        std::string saved;
+        return backend_->Get(key, saved) == ErrorCode::OK && saved == membership;
+    }
     CommitResult InitializeEmptyGeneration(const std::string& generation) {
         if (generation.empty()) return CommitResult::Invalid;
         CommitCursor initial{generation, 0, 0, ""};

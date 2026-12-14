@@ -14,7 +14,34 @@ int main() {
                                    "--etcd_endpoints=etcd://127.0.0.1:2379",
                                    "--memory_ha_peers=host1,host2,host3",
                                    "--metrics_port=42213"};
+    unsetenv("MC_MEMORY_HA_PROOF_TTL_MS");
     auto config = Parse(valid);
+    if (config.proof_ms != 20 ||
+        config.Membership() != "host1,host2,host3:42151:42651")
+        return 5;
+    for (const char* peers : {"host1,host2,host1", "host1,host2,host3,"}) {
+        auto args = valid;
+        args[5] = std::string("--memory_ha_peers=") + peers;
+        try {
+            Parse(args);
+            return 6;
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    auto reordered = valid;
+    reordered[5] = "--memory_ha_peers=host1,host3,host2";
+    if (Parse(reordered).Membership() == config.Membership()) return 7;
+    for (const char* ttl : {"19", "81", "-1", "", "80ms"}) {
+        setenv("MC_MEMORY_HA_PROOF_TTL_MS", ttl, 1);
+        try {
+            Parse(valid);
+            return 8;
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    setenv("MC_MEMORY_HA_PROOF_TTL_MS", "80", 1);
+    if (Parse(valid).proof_ms != 80) return 9;
+    unsetenv("MC_MEMORY_HA_PROOF_TTL_MS");
     if (config.member != 1 || config.lease_seconds != 5 ||
         config.cluster != "custom-cluster")
         return 1;

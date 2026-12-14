@@ -10,6 +10,8 @@
 
 namespace mooncake::memory_ha {
 struct RuntimeConfig {
+    static constexpr int kMaxProofMs = 80;
+    int proof_ms = 20;
     int member = -1, rpc_base = 42151, replication_base = 42651,
         metrics_port = 0;
     int lease_seconds = 5, kv_lease_ms = 1000, client_ttl_seconds = 600;
@@ -53,13 +55,20 @@ struct RuntimeConfig {
                     "ports");
             hosts.push_back(host);
         }
-        if (hosts.size() != 3)
+        if (hosts.size() != 3 || value.back() == ',')
             throw std::invalid_argument(
                 "exactly three voting members required");
         return hosts;
     }
+    // Order is material: peer indices identify voters in quorum certificates.
+    std::string Membership() const {
+        return hosts.at(0) + "," + hosts.at(1) + "," + hosts.at(2) + ":" +
+               std::to_string(rpc_base) + ":" + std::to_string(replication_base);
+    }
     static RuntimeConfig Parse(int argc, char** argv) {
         RuntimeConfig c;
+        if (const char* ttl = std::getenv("MC_MEMORY_HA_PROOF_TTL_MS"))
+            c.proof_ms = Number(ttl, 20, kMaxProofMs);
         if (argc == 6 && std::string(argv[1]) == "--isolated-memory-ha") {
             c.member = Number(argv[2], 0, 2);
             c.cluster = argv[3];
@@ -108,6 +117,9 @@ struct RuntimeConfig {
             c.cluster = take("--cluster_id");
             c.etcd = take("--etcd_endpoints");
             c.hosts = Hosts(take("--memory_ha_peers"));
+            if (c.hosts[0] == c.hosts[1] || c.hosts[0] == c.hosts[2] ||
+                c.hosts[1] == c.hosts[2])
+                throw std::invalid_argument("voting peers must be distinct");
             c.bind = take("--rpc_address", c.bind);
             c.rpc_base = Number(take("--rpc_port_base", "42151"), 1, 65533);
             c.replication_base =

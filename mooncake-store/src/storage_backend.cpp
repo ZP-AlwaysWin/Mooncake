@@ -1808,6 +1808,13 @@ BucketStorageBackend::~BucketStorageBackend() {
 
 tl::expected<void, ErrorCode> BucketStorageBackend::AcquireDiskOwnerLocks() {
     namespace fs = std::filesystem;
+    // A hostPath may still be owned by a terminating Store. Keep LOCK_NB:
+    // one shared deadline for all disks, and never scan or serve without
+    // acquiring every exclusive lock. Preserve fail-fast for non-HA clients.
+    const char* mode = std::getenv("MC_MEMORY_HA");
+    const bool wait_for_owner = mode && std::string_view(mode) == "1";
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(15);
     for (const auto& disk_path : disk_paths_) {
         std::error_code create_ec;
         fs::create_directories(disk_path, create_ec);
@@ -1821,11 +1828,22 @@ tl::expected<void, ErrorCode> BucketStorageBackend::AcquireDiskOwnerLocks() {
             ReleaseDiskOwnerLocks();
             return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
         }
-        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
-            LOG(ERROR) << "storage_path already held by another live client: "
-                       << disk_path
-                       << ". LOCAL_DISK requires one client per storage_path "
-                          "(use standalone store or per-client directories).";
+        unsigned retries = 0;
+        while (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            const int error = errno;
+            if (wait_for_owner &&
+                (error == EWOULDBLOCK || error == EINTR) &&
+                std::chrono::steady_clock::now() < deadline) {
+                if (retries++ == 0)
+                    LOG(WARNING) << "Waiting for exclusive LOCAL_DISK lock: "
+                                 << disk_path;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
+            }
+            LOG(ERROR) << "Cannot acquire exclusive LOCAL_DISK lock: "
+                       << disk_path << ", errno=" << error
+                       << ", retries=" << retries
+                       << ". LOCAL_DISK requires one client per storage_path.";
             ::close(fd);
             ReleaseDiskOwnerLocks();
             return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
