@@ -1023,7 +1023,7 @@ int main(int argc, char** argv) {
     auto since=[](auto t){return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now()-t).count();};
     // All voting members must use the same admission protocol. Positive
-    // business-RPC proofs last 20 ms from the START of a linearizable Get.
+    // business-RPC proofs are bounded from the START of a linearizable Get.
     // Acquirers wait 200 ms before enabling native allocation/business RPC.
     // Keep the linearizable CAS for replication and durable range grants.
     auto boot_ns=[]() -> uint64_t {
@@ -1040,7 +1040,25 @@ int main(int argc, char** argv) {
     std::atomic<uint64_t> proof_reads{}, joined_refreshes{};
     // one term per serving process: even after a failed etcd read no proof
     // outlives its BOOTTIME deadline. Never spend time holding proof_mutex on IO.
-    constexpr uint64_t proof_ttl_ns = 20000000;
+    // All short-proof versions wait at least 200 ms after election. Limit
+    // the longest proof to 80 ms, retaining 120 ms of separation even
+    // with mixed 20/80 ms members. CLOCK_BOOTTIME includes suspend time.
+    constexpr unsigned max_proof_ms = 80;
+    constexpr uint64_t activation_grace_ns = 200000000;
+    static_assert(max_proof_ms * 1000000ULL < activation_grace_ns / 2);
+    unsigned proof_ms = 20;
+    if (const char* setting = std::getenv("MC_MEMORY_HA_PROOF_TTL_MS")) {
+        const std::string_view value(setting);
+        const auto [end, error] = std::from_chars(
+            value.data(), value.data() + value.size(), proof_ms);
+        if (error != std::errc{} || end != value.data() + value.size() ||
+            proof_ms < 20 || proof_ms > max_proof_ms) {
+            std::cerr << "MC_MEMORY_HA_PROOF_TTL_MS must be 20..80" << std::endl;
+            return 2;
+        }
+    }
+    const uint64_t proof_ttl_ns = uint64_t(proof_ms) * 1000000ULL;
+    const auto refresh_interval = std::chrono::milliseconds(proof_ms * 3 / 5);
     std::atomic<bool> epoch_revoked{};
     auto refresh_proof = [&](uint64_t epoch, bool proactive) {
         {
@@ -1085,7 +1103,7 @@ int main(int argc, char** argv) {
             if (last && now >= last && now - last <= 100000000ULL &&
                 short_proofs && service_ready.load() && !epoch_revoked.load())
                 refresh_proof(term.load(), true);
-            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+            std::this_thread::sleep_for(refresh_interval);
         }
     });
     auto may_reply = [&](uint64_t epoch) {
@@ -1764,7 +1782,7 @@ int main(int argc, char** argv) {
         }
         auto lease = *acquired->session;
         if (short_proofs) {
-            const uint64_t guard_end=boot_ns()+200000000;
+            const uint64_t guard_end = boot_ns() + activation_grace_ns;
             while(boot_ns()<guard_end) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         // Recheck after winning: a cursor advancement immediately before
