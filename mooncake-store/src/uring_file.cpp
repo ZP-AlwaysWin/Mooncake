@@ -898,7 +898,7 @@ UringFile::UringFile(const std::string& filename, int fd,
                      << filename;
     }
     if (use_direct_io_) {
-        LOG(INFO) << "[UringFile] O_DIRECT mode enabled for " << filename;
+        VLOG(1) << "[UringFile] O_DIRECT mode enabled for " << filename;
     }
 }
 
